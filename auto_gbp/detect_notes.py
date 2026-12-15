@@ -14,6 +14,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+if __package__:
+    from .geometry import DEFAULT_VANISHING_Y, LaneGeometry
+else:
+    from geometry import DEFAULT_VANISHING_Y, LaneGeometry
+
 
 REFERENCE_WIDTH = 1600
 REFERENCE_HEIGHT = 900
@@ -78,7 +83,8 @@ def detect(image: np.ndarray, hue_low: int, hue_high: int,
 def extract_markers(raw: np.ndarray, min_note_y: int = 38,
                     frame_shape: tuple | None = None,
                     offset: tuple[int, int] = (0, 0), *,
-                    build_mask: bool = True) -> tuple[np.ndarray | None, list[dict]]:
+                    build_mask: bool = True, geometry: LaneGeometry | None = None,
+                    checkpoints: bool = False) -> tuple[np.ndarray | None, list[dict]]:
     """Horizontal note faces; perspective constrains their expected width."""
     height, width = (frame_shape or raw.shape)[:2]
     sx, sy = width / REFERENCE_WIDTH, height / REFERENCE_HEIGHT
@@ -90,10 +96,47 @@ def extract_markers(raw: np.ndarray, min_note_y: int = 38,
     for label in range(1, count):
         x, y, w, h, area = map(int, stats[label])
         yr, wr, hr = (y + offset[1]) / sy, w / sx, h / sy
-        expected_width = 5 + 0.36 * yr
-        if yr < min_note_y or not 0.60 * expected_width <= wr <= 1.65 * expected_width:
+        cy_ref = yr + hr / 2
+        expected_width = geometry.note_width(cy_ref) if geometry else 5 + 0.36 * yr
+        if yr < min_note_y:
             continue
-        if not 2 <= hr <= 60 or wr / max(hr, 1) < 2.3 or area < 10 * sx * sy:
+        # Adjacent same-color notes (e.g. double flicks on neighbouring lanes)
+        # overlap horizontally because note face width exceeds lane pitch.
+        # Split a merged pair only when its width matches expected_width + pitch
+        # and its two half-centres land squarely on adjacent integer lanes.
+        split_centres = None
+        if geometry is not None:
+            pitch = geometry.pitch(cy_ref)
+            pair_width = expected_width + pitch
+            if (pitch > 0 and 0.85 * pair_width <= wr <= 1.25 * pair_width
+                    and 2 <= hr <= 60 and wr / max(hr, 1) >= 2.3 and area >= 0.45 * w * h):
+                mid_x_ref = (x + offset[0] + w / 2) / sx
+                left_x_ref, right_x_ref = mid_x_ref - pitch / 2, mid_x_ref + pitch / 2
+                left_lf = geometry.lane(left_x_ref, cy_ref)
+                right_lf = geometry.lane(right_x_ref, cy_ref)
+                lane_l, lane_r = round(left_lf), round(right_lf)
+                if (0 <= lane_l and lane_r == lane_l + 1 < 7
+                        and abs(left_lf - lane_l) <= 0.30 and abs(right_lf - lane_r) <= 0.30):
+                    split_centres = (left_x_ref * sx, right_x_ref * sx)
+        if split_centres is not None:
+            if kept is not None:
+                region = kept[y:y + h, x:x + w]
+                region[labels[y:y + h, x:x + w] == label] = 255
+            note_w = min(w, max(1, round(expected_width * sx)))
+            for cx_px in split_centres:
+                nx = max(x + offset[0], round(cx_px - note_w / 2))
+                markers.append({"x": nx, "y": y + offset[1], "width": note_w, "height": h,
+                                "center_x": round(cx_px, 1),
+                                "center_y": round(y + offset[1] + h / 2, 1),
+                                "mask_area": area // 2})
+            continue
+        if not 0.60 * expected_width <= wr <= 1.65 * expected_width:
+            continue
+        # A green checkpoint can shrink to a single scanline. Keep it only
+        # provisionally, until the ribbon above AND below has been verified.
+        thin = (checkpoints and h == 1 and .70 * expected_width <= wr <= 1.25 * expected_width
+                and area >= .8 * w)
+        if (not thin and hr < 2) or hr > 60 or wr / max(hr, 1) < 2.3 or area < 10 * sx * sy:
             continue
         # Restrict label comparison to its bounding box, not the full frame.
         if kept is not None:
@@ -169,10 +212,52 @@ def _top_geometry(height: int, width: int, top: float, bottom: float):
     return x1, y1, x2, y2, field
 
 
+def _ribbon_positions(green, row, geometry, x1, y1, sx, sy):
+    """Fit the centre of a local straight ribbon in perspective-corrected lanes."""
+    step = max(3, round(7 * sy))
+
+    def runs(y):
+        if y < 1 or y + 1 >= green.shape[0]:
+            return []
+        depth = (y + y1) / sy
+        pitch = geometry.pitch(depth)
+        if pitch <= 0:
+            return []
+        strip = green[y-1:y+2]
+        columns = np.flatnonzero(np.count_nonzero(strip, axis=0) >= 2)
+        if not len(columns):
+            return []
+        sections = np.split(columns, np.flatnonzero(np.diff(columns) > 1) + 1)
+        return [float(geometry.lane((x1 + (s[0] + s[-1]) / 2) / sx, depth))
+                for s in sections if len(s) >= max(2, round(.12 * pitch * sx))]
+
+    middle = runs(row)
+    above, below = runs(row - step), runs(row + step)
+    if not above or not below:
+        return middle
+    # The intercept of a three-point linear fit is the mean. A bend, merge
+    # or ambiguous neighbour must not pull a finger onto a different slide.
+    positions = list(middle)
+    for a in above:
+        matches = [b for b in below if abs(a - b) <= .75]
+        if len(matches) != 1 or sum(abs(c - matches[0]) <= .75 for c in above) != 1:
+            continue
+        b = matches[0]
+        mid = (a + b) / 2
+        nearby = [i for i, p in enumerate(middle) if abs(p - mid) <= .5]
+        if not nearby and all(abs(p - mid) > .75 for p in positions):
+            positions.append(mid)
+        elif len(nearby) == 1 and abs(middle[nearby[0]] - mid) <= .14:
+            positions[nearby[0]] = (a + middle[nearby[0]] + b) / 3
+    return sorted(positions)
+
+
 def analyze_top_frame(image: np.ndarray, top: float = 34, bottom: float = 200,
                       observation_y: float = 160, judgment_y: float = 738.52,
                       render: bool = True, green_holds: bool = False,
-                      lane_spacing: float = 43, flicks: bool = False) -> tuple[dict, dict]:
+                      lane_spacing: float = 43, flicks: bool = False,
+                      vanishing_y: float = DEFAULT_VANISHING_Y,
+                      confirmation_y: float = 0) -> tuple[dict, dict]:
     """Detect note faces only in a small top ROI; all coordinates remain frame-relative.
 
     Fixed lines are calibration, not observed evidence. No hold association or
@@ -180,6 +265,9 @@ def analyze_top_frame(image: np.ndarray, top: float = 34, bottom: float = 200,
     """
     if not 0 <= top < bottom <= 900 or not top <= observation_y < bottom or not 0 <= judgment_y < 900:
         raise ValueError("顶部范围/观察线/底部判定线参数不合法")
+    if confirmation_y and not observation_y < confirmation_y < bottom:
+        raise ValueError("确认线须在观察线下方且位于检测范围内")
+    geometry = LaneGeometry(observation_y, lane_spacing, vanishing_y)
     height, width = image.shape[:2]
     sx, sy = width / 1600, height / 900
     x1, y1, x2, y2, field = _top_geometry(height, width, top, bottom)
@@ -187,6 +275,7 @@ def analyze_top_frame(image: np.ndarray, top: float = 34, bottom: float = 200,
     if roi.size == 0:
         raise ValueError("图像过小，顶部区域为空")
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    green_support = cv2.bitwise_and(cv2.inRange(hsv, (35, 65, 85), (85, 255, 255)), field)
     if render:
         overlay, features, filtered = image.copy(), np.zeros_like(image), np.zeros_like(image)
     groups = {}
@@ -202,7 +291,22 @@ def analyze_top_frame(image: np.ndarray, top: float = 34, bottom: float = 200,
             groups[name] = []
             continue
         raw = cv2.bitwise_and(cv2.inRange(hsv, low, high), field)
-        kept, markers = extract_markers(raw, top, image.shape, (x1, y1), build_mask=render)
+        green_faces = name == 'green_nodes'
+        kept, markers = extract_markers(raw, top, image.shape, (x1, y1), build_mask=render,
+                                        geometry=geometry, checkpoints=green_faces)
+        if green_faces:
+            classify_green_roles(markers, green_support, (x1, y1), field)
+            accepted = []
+            for node in markers:
+                if node['height'] == 1 and node['green_role'] != 'middle':
+                    if render:
+                        x = node['x'] - x1
+                        kept[node['y'] - y1, x:x+node['width']] = 0
+                    continue
+                if node['green_role'] == 'head' and node['height'] / sy < .09 * node['width'] / sx:
+                    node['green_role'] = 'middle'
+                accepted.append(node)
+            markers = accepted
         if render:
             filtered[y1:y2, x1:x2][kept > 0] = roi[kept > 0]
         for index, note in enumerate(markers, 1):
@@ -215,37 +319,37 @@ def analyze_top_frame(image: np.ndarray, top: float = 34, bottom: float = 200,
                 cv2.putText(overlay, f"{prefix}{index}", (x, max(12, y - 3)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
         groups[name] = markers
-    green_support = cv2.bitwise_and(cv2.inRange(hsv, (35, 65, 85), (85, 255, 255)), field)
     classify_yellow_connections(groups["yellow_notes"], green_support, (x1, y1))
-    classify_green_roles(groups['green_nodes'] + groups['yellow_notes'], green_support, (x1, y1), field)
+    classify_green_roles(groups['yellow_notes'], green_support, (x1, y1), field)
     classify_yellow_connections(groups["flick_notes"], green_support, (x1, y1))
     for canvas in ((features, overlay, filtered) if render else ()):
         cv2.rectangle(canvas, (x1, y1), (x2 - 1, y2 - 1), (100, 100, 100), 1)
         cv2.line(canvas, (x1, round(observation_y * sy)), (x2 - 1, round(observation_y * sy)), (0, 200, 255), 1)
+        if confirmation_y:
+            cy = round(confirmation_y * sy)
+            cv2.line(canvas, (x1, cy), (x2 - 1, cy), (255, 170, 80), 1)
         cv2.line(canvas, (0, round(judgment_y * sy)), (width - 1, round(judgment_y * sy)), (100, 100, 100), 1)
     result = {"image_width": width, "image_height": height, **groups,
               "green_segments": [], "detection_region": [x1, y1, x2 - x1, y2 - y1],
               "observation_line": {"y": observation_y * sy, "source": "configured"},
               "judgment_line": {"y": judgment_y * sy, "source": "configured"}}
+    if confirmation_y:
+        result['confirmation_line'] = dict(y=confirmation_y * sy, source='configured')
     if green_holds:
-        # Sample only a thin strip at the observation line, not the complete
-        # path. Each lane uses a narrow centre window to reduce neighbour bleed.
+        # Use the same depth for finger positions and confirmed node events.
         green = green_support
-        yy = round(observation_y * sy) - y1
-        # Continuous ribbon positions retain between-lane motion. Fixed lane
-        # probes alone mistake a diagonal leaving a lane for a hold ending.
-        strip = green[max(0, yy - 1):min(green.shape[0], yy + 2)]
-        columns = np.flatnonzero(np.mean(strip > 0, axis=0) >= .5) if strip.size else np.array([], dtype=int)
-        runs = np.split(columns, np.flatnonzero(np.diff(columns) > 1) + 1) if len(columns) else []
-        result["green_positions"] = [float(((x1 + (run[0] + run[-1]) / 2) / sx - 800) / lane_spacing + 3)
-                                     for run in runs if len(run) >= max(2, round(4 * sx))]
+        depth = confirmation_y or observation_y
+        yy = round(depth * sy) - y1
+        lane_spacing = geometry.pitch(depth)
+        result["green_positions"] = _ribbon_positions(green, yy, geometry, x1, y1, sx, sy)
         ribbon = []
         for lane in range(7):
             xx = round((800 + (lane - 3) * lane_spacing) * sx) - x1
             half_width = max(1, round(lane_spacing * .2 * sx))
             patch = green[max(0, yy - 1):min(green.shape[0], yy + 2),
                           max(0, xx - half_width):min(green.shape[1], xx + half_width + 1)]
-            ribbon.append(bool(patch.size and np.count_nonzero(patch) / patch.size >= .35))
+            ribbon.append(bool((patch.size and np.count_nonzero(patch) / patch.size >= .35)
+                               or any(abs(p - lane) <= .25 for p in result['green_positions'])))
         result["green_ribbon"] = ribbon
     return result, ({"08_features.png": features, "04_overlay.png": overlay,
                      "06_relevant_only.png": filtered} if render else {})

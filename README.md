@@ -1,40 +1,16 @@
 # Auto GBP
 
-ADB 多点触摸模块通过 Git submodule 引用独立仓库 [adb_gbp_touch](https://github.com/Alex-J4096/adb_gbp_touch)。主项目固定其提交版本，不再单独维护一份库源码；库的独立用法见 [模块说明](adb_gbp_touch/README.md)。
+基于 Python、OpenCV 和 Windows 窗口捕捉的音游自动输入原型，面向 MuMu 模拟器中的七轨游戏画面。支持顶部或底部区域识别，按人工校准的延迟调度键盘或多点触摸输入，并提供实时预览、判定文字监测与离线录制回放工具。
 
-基于 Python、OpenCV 和 Windows 窗口捕捉的音游自动输入原型，面向 MuMu 模拟器中的七轨游戏画面。支持顶部或底部区域识别，按人工校准的延迟调度键盘或多点触摸输入，并提供实时预览和离线截图分析。
-
-支持普通音符、黄色音符、绿色长押及粉色 flick。默认键盘模式的绿色换轨使用实验性双键交接，flick 使用模拟器预设手势宏；触摸模式则通过 ADB 控制通道注入多点触摸。
-
-主程序另提供实验性 `touch` 输入后端，支持普通点击、长押、连续滑条和向上 flick。接入前可先按 [ADB 双指触摸测试说明](adb_gbp_touch/README.md#独立测试)完成独立验证。
-
-### 实验性触摸输入
-
-TUI 的“触摸输入”页可选择 `touch`，设置 ADB 路径、实例地址、scrcpy 3.3.3 服务端路径、Android 当前横屏尺寸及独立延迟。配置可正常保存到 TOML；切回 `keyboard` 后仍使用原来的键盘参数。已有配置不会自动改成触摸模式。
-
-```powershell
-uv run python -m auto_gbp.live_preview --title "MuMu安卓设备" --output-backend touch --adb-serial 127.0.0.1:5555 --touch-server tools/scrcpy-win64-v3.3.3/scrcpy-server --touch-size 1920 1080 --touch-delay-ms 350 --send-keys --key-log
-```
-
-地址、路径和尺寸请按已通过的独立测试填写。`350` 仅为延迟试验起点，不能保证与键盘模式相同；默认触摸延迟为 0，尚未校准。触摸延迟覆盖 top/bottom 的键盘延迟，F6～F9 调节当前运行值。关闭随机偏移后先在简单谱面校准。
-
-- `--send-keys` 为兼容旧配置保留的真实输入开关，也控制触摸。不加时只 dry-run，不连接 ADB。
-- 触点位置由 `key-x` / 1600、`judgment-y` / 900 比例映射到 `touch-size`，因此捕捉裁剪必须对应完整 Android 游戏画面，无工具栏及黑边。运行中不要旋转设备。
-- 触摸模式不会发送 Windows 按键；`touch-sent` 日志记录音符身份和动作。每条长押动态分配独立触点，换轨保持身份不变，允许经过同一轨道，不按轨道绑定手指。日志不是 Android 接收确认。
-- “长押”页的绿色换轨开关在 touch 模式控制连续跟随：观察线上的绿条位置经过基础延迟后映射到判定线；每帧匹配明确时移动原触点。双条合并、关联不明确时保持位置，不猜测交换身份；交叉和遮挡仍需实测。
-- “Flick”页的 Flick 开关也控制 touch 模式。独立 flick 新建触点；长押尾 flick 复用原触点向上移动后抬起，另一根手指可同时运动或释放。已丢失触点的尾 flick 不补造一根手指。
-- “触摸输入”页新增：`touch-flick-duration-ms`（默认 60ms）、`touch-flick-distance`（默认 120，900 高基准）和 `touch-flick-delay-ms`（空值跟随触摸基础延迟）。可先保持当前已校准 tap 延迟不变。
-- 触摸 flick 不使用 qweruio 宏，也不使用宏的保持/释放时长；它在滑动结束时抬起。尾 flick 仍沿用尾端关联保护期及原有 20..50ms 时间偏移约束。触摸滑条不使用键盘的换轨重叠时长。
-- 仍要求目标窗口在前台且可见；暂停、失焦、最小化会取消待发送动作并释放触点，退出时先释放再关闭连接。连接中断时无法保证 Android 收到释放，需观察残留触点，必要时重启游戏/模拟器。
-- ADB 仅在启动时准备服务，音符通过持久连接发送，不逐音符调用 shell。仅测试默认 Android 显示，MuMu 窗口与 ADB 实例必须由使用者确认一致。
-
-滑条跟随为实验性决策；普通收尾仍依赖绿条消失确认及尾端缓冲。输入层验证通过不代表所有原有 Miss 已修复。默认沿用配置中的 Flick/换轨开关，可用 `--no-flicks` / `--no-green-slides` 分别关闭。
+支持普通音符、黄色音符、绿色长押/滑条及粉色 flick：
+- **触摸后端（`touch`，推荐）**：通过 ADB 控制通道（`scrcpy-server`）注入真多点触摸，支持点击、长押、连续滑条与向上 flick。独立仓库为 Git submodule [adb_gbp_touch](https://github.com/Alex-J4096/adb_gbp_touch)，接入前可先按 [模块独立测试说明](adb_gbp_touch/README.md#独立测试) 完成验证。
+- **键盘后端（`keyboard`）**：发送 Windows 按键，绿色换轨采用实验性双键交接，flick 使用模拟器预设手势宏。
 
 ## 环境与准备
 
-- Windows，Python 3.11 或更新版本，使用 uv 管理依赖。
+- Windows，Python 3.11 或更新版本，使用 `uv` 管理依赖。
 - MuMu 模拟器，游戏参考分辨率为 **1600×900**。
-- 保持窗口可见、未最小化且不被遮挡；发送按键时 MuMu 必须在前台。
+- 保持窗口可见、未最小化且不被遮挡；发送真实输入时 MuMu 必须在前台。
 - 使用键盘模式时，在模拟器内配置以下键位，从左到右对应七条轨道；触摸模式不需要键盘映射。
 
 | 轨道 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
@@ -42,7 +18,7 @@ uv run python -m auto_gbp.live_preview --title "MuMu安卓设备" --output-backe
 | 普通点击 / 长押 | a | s | d | f | j | k | l |
 | flick 手势宏 | q | w | e | r | u | i | o |
 
-键盘模式 flick 的方向、距离和速度由 MuMu 手势宏决定。Android 的 240 DPI 不影响截图像素坐标；Windows 客户区可能包含工具栏和黑边，需要单独确认裁剪。
+键盘模式 flick 的方向、距离和速度由 MuMu 手势宏决定。Android 的 240 DPI 不影响截图像素坐标；Windows 客户区若包含除 MuMu 顶栏以外的黑边或侧栏，需通过 `--crop` 手动指定完整游戏画面。
 
 ## 快速开始
 
@@ -63,30 +39,6 @@ uv sync --locked
 
 `uv sync` 不会下载 Git 子模块；GitHub 的主仓库 ZIP 通常不含子模块内容，推荐使用上述克隆命令。Python 导入仍是 `from adb_gbp_touch import ...`，无需另外 pip 安装。
 
-仓库分工：
-
-```text
-auto-gbp/
-├── auto_gbp/            # 主项目 Python 包与命令行入口
-├── adb_gbp_touch/       # 独立 Git 子模块
-├── tests/               # 本地测试脚本，不提交到仓库
-├── config.example.toml  # 可提交的配置示例
-├── pyproject.toml       # 主项目依赖
-└── README.md
-```
-
-个人 `config.toml`、外部二进制 `tools/`、截图 `test_pic/` 和产物 `output/` 保留在本地并忽略。主程序从仓库根目录使用 `python -m auto_gbp` 启动；各功能模块也可通过 `python -m auto_gbp.<模块名>` 调用。
-
-### 开发与升级子模块
-
-修改库代码时，在 `adb_gbp_touch` 仓库单独提交并推送；然后在主仓库执行 `git add adb_gbp_touch` 并提交版本指针。必须先确保库提交已推送，否则其他人无法获取对应版本。
-
-仅在明确升级库版本时使用 `git submodule update --remote adb_gbp_touch`；测试通过后提交新指针。日常安装使用不带 `--remote` 的命令，才能保持版本可复现。主项目不使用 uv Git 依赖，也不自动跟随库的最新版本。
-
-### 本地测试
-
-测试脚本统一放在 `tests/`，并由 `.gitignore` 排除，不会随仓库上传。已有本地副本时，可在仓库根目录运行 `uv run python -m unittest discover -s tests`。
-
 ### 终端设置界面（推荐）
 
 安装依赖后运行：
@@ -95,185 +47,113 @@ auto-gbp/
 uv run python -m auto_gbp
 ```
 
-界面使用 Textual，从脚本所在目录的 `config.toml` 读取并填入设置，按“常用、长押、Flick、随机偏移、高级”分组。支持鼠标点击、滚轮、Tab / Shift+Tab 切换控件、空格切换开关和下拉选择。可选输入框清空表示恢复自动值，必填项为空会阻止启动。“显示预览”和“启用全局快捷键”均为正向开关。
+界面使用 Textual，从仓库根目录的 `config.toml` 读取并填入设置，按 **常用、触摸输入、识别与性能、长押与滑条、Flick、随机偏移、判定日志、底部识别、高级/旧项** 分组：
+- 「常用」页集中窗口匹配、输入后端、真实输入/日志开关、预览开关、识别模式以及核心延迟。
+- 仅在特定模式生效的参数标有 `[仅键盘]` 或 `[仅预览]`，并根据当前所选后端/模式自动灰显未生效项。
+- 支持鼠标点击、滚轮、Tab / Shift+Tab 切换控件、空格切换开关和下拉选择。可选输入框清空表示恢复自动值，必填项为空会阻止启动。
+- 底部操作：运行（`Ctrl+R`，仅本次生效）、保存并运行（`Ctrl+S`，写入配置）、取消（`Ctrl+Q`）。真实输入开启时会弹出二次确认框，可按 `Esc` 返回修改。TUI 退出并恢复终端后才进入主程序。
 
-底部“运行”仅本次生效，“保存并运行”写入配置，“取消”退出；快捷键分别为 Ctrl+R、Ctrl+S、Ctrl+Q。真实输入开启时会弹出二次确认框，可按 Esc 返回修改。TUI 退出并恢复终端后才进入游戏主程序，不在表单打开时采集或发送按键。
+推荐在 Windows Terminal 中使用；若终端不支持交互控件，可用 `uv run python -m auto_gbp.launcher --plain` 回退到编号菜单。可用 `--config my_config.toml` 指定其他配置文件。
 
-更新依赖请运行 `uv sync`。推荐在 Windows Terminal 中使用；若终端不支持交互控件，可用 `uv run python -m auto_gbp.launcher --plain` 回退到编号菜单。原有 TOML 配置无需迁移。
+配置文件使用 `[settings]` 表，键名为命令行参数名将连字符替换为下划线；未填写的项目使用程序默认值。可复制 `config.example.toml` 为 `config.toml`，或直接在 TUI 保存配置。保存会重写配置（不保留手写注释）；运行中的热键调整不会自动保存。
 
-配置文件使用 `[settings]` 表，键名为命令行参数名将连字符替换为下划线；未填写的项目使用程序默认值。可复制 `config.example.toml` 为 `config.toml`，或直接在 TUI 保存配置。示例默认关闭真实输入，参数只是调试起点。个人 `config.toml`、外部工具 `tools/` 和测试截图 `test_pic/` 不提交到仓库。保存会重写配置（不保留手写注释）；运行中的热键调整不会自动保存。
+### 触摸输入模式
 
-可用 `uv run python -m auto_gbp.launcher --config my_config.toml` 选择其他配置。文件不存在时使用程序默认值，选择保存才创建；格式错误或未知配置项会报错，不会静默忽略。
-
-`flick-tail-guard-ms` 也已加入设置，默认 250ms，范围 0～2000ms。它控制尾 flick 候选的固定保护期，不是宏输入延迟；不随每帧续期。`flick-tail-release-ms` 则是宏触发后松开长押键的间隔，两者不同。
-
-### 底部识别模式（实验性）
-
-在 TUI「常用」将识别模式设为 `bottom`，在「底部识别」调整独立延迟和观察范围。已有配置仍默认使用顶部模式，不会自动覆盖你的校准值。
-
-先预览，不发送按键：
+在 TUI「常用」将输入后端设为 `touch`，并在「触摸输入」页设置 ADB 路径、实例地址、scrcpy 3.3.3 服务端路径、Android 当前横屏尺寸及触摸参数；或直接命令行运行：
 
 ```powershell
-uv run python -m auto_gbp.live_preview --title "MuMu安卓设备" --region bottom --preview
+uv run python -m auto_gbp.live_preview --title "MuMu安卓设备" --output-backend touch --adb-serial 127.0.0.1:5555 --touch-server tools/scrcpy-win64-v3.3.3/scrcpy-server --touch-size 1920 1080 --touch-delay-ms 335 --send-keys --key-log
 ```
 
-底部默认识别 `y=480～700`，观察线 `y=600`（1600×900 基准）。无预览时只抓取该区域。轨道间距由 `key-x` 的平均间距及 `judgment-y` 按透视换算，不使用顶部的 43px；请先用预览刻度确认对齐。原有 `bottom-band` 是延迟测量区域，不是底部模式识别区域。
-
-`--bottom-delay-ms` 默认 **0ms，仅为未校准起点**；不沿用 `--delay-ms` 的顶部值。下面的 80ms 只是命令示例，请按实测修改：
-
-```powershell
-uv run python -m auto_gbp.live_preview --title "MuMu安卓设备" --region bottom --bottom-delay-ms 80 --send-keys --key-log
-```
-
-F6/F7、F8/F9 继续调整当前模式延迟，运行中调整不会自动保存。底部 flick 默认沿用底部延迟，另行校准使用 `--bottom-flick-delay-ms`；顶部 `--flick-delay-ms` 在底部模式下不生效。配置字段为 `region = "bottom"`、`bottom_delay_ms`、`bottom_flick_delay_ms`（可省略）、`lower_band = [480, 700]`、`lower_observation_y = 600`。
-
-底部节点更大，但提前量更少，也可能被 AUTO、判定文字和击打光效遮挡。现有长押消失确认仍需 60ms，低延迟时可能来不及按原定时刻收尾；换轨、尾 flick 的原有偏移规则保持不变。本模式尚需实机验证，并不等同于已经修复绿条漏检；校准时建议先关闭随机偏移。
+- `--touch-delay-ms` 默认 `0`（待校准），覆盖 top/bottom 的键盘延迟；运行时可用 `F6～F9` 实时微调。建议先关闭随机偏移并在简单谱面校准。
+- `--send-keys` 同时控制触摸与键盘真实输出；不加时仅 dry-run，不连接 ADB。
+- 触点坐标由 `key-x / 1600`、`judgment-y / 900` 比例映射到 `touch-size`（填 Android 横屏分辨率，如 `1920 1080`），运行中不要旋转设备。
+- 每条长押动态分配独立触点，连续滑条按观察线绿条位置映射移动原触点；普通收尾优先采用两帧确认的尾节点，否则走绿条消失确认。
+- 触摸 flick 参数：`--touch-flick-duration-ms`（默认 **40ms**）、`--touch-flick-distance`（默认 **120**，900 高基准）、`--touch-flick-delay-ms`（空值跟随 `touch-delay-ms`）。
+- 触摸 flick 滑动到终点后保留短暂端点驻留（18ms）再抬起，双押/多指同时 flick 自动错峰 2ms，降低 Android / `scrcpy-server` 同毫秒多指事件冲突；长押尾 flick 复用原触点向上滑动后抬起，已丢失触点的尾 flick 不补造新手指。
+- 暂停、失焦、最小化或退出会取消待发送动作并释放全部触点。ADB 仅在启动时准备服务，运行中通过持久连接发送。
 
 ### 直接命令行运行
 
-原有 `auto_gbp/live_preview.py` 用法保持不变，**不会读取启动器的配置文件**，默认值仍见下表。
-
-在项目目录安装依赖：
+`auto_gbp/live_preview.py` **不会读取启动器的 `config.toml`**，直接使用命令行参数与默认值：
 
 ```powershell
-uv sync
-```
-
-先打开预览检查画面与识别结果，不发送真实按键：
-
-```powershell
+# 先打开预览检查画面与识别结果（不发送真实输入）
 uv run python -m auto_gbp.live_preview --preview
-```
 
-确认后启动真实输出，可选开启按键日志：
-
-```powershell
+# 键盘模式真实输出
 uv run python -m auto_gbp.live_preview --send-keys
 uv run python -m auto_gbp.live_preview --send-keys --key-log
 ```
 
-默认配置无需逐项填写：
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--title` | `MuMu` | 窗口标题子串匹配（多窗口请用 `--hwnd`） |
+| `--region` / 预览 | `top` / 关闭 | 顶部模式无预览仅截取顶部小区域 |
+| `--output-backend` / `--input-mode` | `keyboard` / `vk` | 输入后端与键盘发送方式 |
+| `--delay-ms` / `--touch-delay-ms` | `350` / `0` ms | 人工校准延迟，随游戏速度与环境变化 |
+| `--green-holds` / `--green-slides` / `--flicks` | 开启 | 可用 `--no-...` 分别关闭 |
+| `--green-tail-release-ms` | `0` ms | 普通长押尾额外释放缓冲（范围 0～200ms） |
+| `--touch-flick-duration-ms` / `--touch-flick-distance` | `40` ms / `120` | 触摸 flick 滑动时长与向上距离 |
+| `--hold-ms` / `--flick-hold-ms` / `--flick-tail-release-ms` | `30` ms | 键盘点击、宏键保持与尾 flick 释放间隔 |
+| `--fps` / `--process-width` / `--cv-threads` | `60` / `800` / `2` | 采集上限、缩放宽度与 OpenCV 线程数 |
+| `--send-keys` / `--key-log` / `--timing-jitter` / `--judgment-monitor` | 关闭 | 需显式开启 |
 
-| 配置 | 默认值 |
-| --- | --- |
-| 窗口标题匹配 | MuMu |
-| 检测范围 / 预览 | 顶部 / 关闭 |
-| 人工下落延迟 / 输入模式 | 350ms / vk |
-| 长押 / 实验性换轨 / flick | 开启 |
-| 普通键 / flick 宏键保持时间 | 30ms |
-| 长押尾 flick 触发后的释放间隔 | 30ms |
-| 采集频率上限 / 识别宽度 | 60 FPS / 800 像素 |
-| 真实按键 / 按键日志 / 随机偏移 | 关闭，需显式开启 |
-
-**350ms 是当前游戏设置的手工校准值，不是自动测量结果。** 改变游戏速度、观察线或运行环境后应重新校准。不带 `--send-keys` 时为 dry-run：只识别、调度和打印模拟输出，不按键。
-
-旧的显式参数仍可使用，例如 `--green-holds --green-slides --flicks --no-preview`，但在当前默认配置下可以省略。
-
-## 常用命令
-
-### 选择窗口与裁剪
+### 常用命令
 
 ```powershell
+# 列出可见窗口及 HWND / 手动裁剪客户区物理像素
 uv run python -m auto_gbp.live_preview --list
-uv run python -m auto_gbp.live_preview --title "MuMu"
-uv run python -m auto_gbp.live_preview --hwnd 0x123456 --preview
-```
+uv run python -m auto_gbp.live_preview --hwnd 0x123456 --preview --crop 0 0 1600 900
 
-句柄是示例，请替换为窗口列表中的值。标题匹配多个窗口时，使用 `--hwnd` 精确选择。
-
-预览中按 `4` 查看原始捕捉；如包含工具栏或黑边，用 `--crop X Y W H` 指定客户区内的游戏区域：
-
-```powershell
-uv run python -m auto_gbp.live_preview --preview --crop 0 0 1600 900
-```
-
-裁剪采用 Windows 客户区物理像素。以上只是示例，不一定等于模拟器的 Android 分辨率。
-
-### 延迟与功能开关
-
-```powershell
-# 指定延迟
-uv run python -m auto_gbp.live_preview --send-keys --delay-ms 360
-
-# 仅普通音符（含黄色普通音符）
+# 仅普通音符（关闭长押和 flick）
 uv run python -m auto_gbp.live_preview --send-keys --no-green-holds --no-flicks
 
-# 保留同轨长押，关闭实验性换轨
-uv run python -m auto_gbp.live_preview --send-keys --no-green-slides
-
-# 单独设置 flick 延迟
-uv run python -m auto_gbp.live_preview --send-keys --flick-delay-ms 330
-```
-
-`--no-green-holds` 同时禁用换轨。关闭长押后，识别为长押连接节点的黄色音符不会退化为普通点击。
-
-### 单键测试
-
-```powershell
+# 键盘单键测试（等待 3 秒切回 MuMu）
 uv run python -m auto_gbp.live_preview --send-keys --test-key f
 uv run python -m auto_gbp.live_preview --send-keys --test-key r
 ```
 
-程序等待三秒，期间切回 MuMu；目标窗口未聚焦时取消测试。`f` 测试中间轨普通键，`r` 测试对应 flick 宏键。测试不识别画面，保持时长由 `--hold-ms` 控制。
+### 底部识别模式（实验性）
+
+在 TUI「常用」将识别模式设为 `bottom`，并在「底部识别」页调整 `--bottom-delay-ms`（默认 `0ms`，不沿用顶部延迟）、`--bottom-flick-delay-ms`、`--lower-band`（默认 `480 700`）与 `--lower-observation-y`（默认 `600`）。底部节点更大但提前量更少，易受判定文字与光效遮挡，使用前建议 `--preview` 检查刻度对齐。
 
 ## 预览与快捷键
 
-`--preview` 开启捕捉预览和底部延迟测量。默认无预览模式省去显示及底部检测开销；顶部无预览模式只采集顶部小区域。
-
-全局快捷键无需切出 MuMu：
+全局快捷键无需切出 MuMu（加 `--no-hotkeys` 禁用全部全局热键）：
 
 | 按键 | 功能 |
 | --- | --- |
-| F6 / F7 | 延迟 −50 / +50ms |
-| F8 / F9 | 延迟 −10 / +10ms |
-| F10 | 暂停 / 恢复 |
-| F11 | 退出 |
+| `F6` / `F7` | 当前延迟 −50 / +50ms |
+| `F8` / `F9` | 当前延迟 −10 / +10ms |
+| `F10` | 暂停 / 恢复 |
+| `F11` | 退出 |
+| `Ctrl+Shift+F12` | 弹出保存框导出本次运行的 key 日志 |
 
-如快捷键被占用，可加 `--no-hotkeys` 禁用注册。终端中也可用 `Ctrl+C` 退出。
-
-预览窗口获得焦点时：
-
-- `1` 纯色特征图，`2` 原图标注，`3` 过滤后的像素，`4` 原始捕捉。
-- `[` / `]` 调整延迟 −/+10ms；空格暂停；`Q` / `Esc` 退出。
-
-真实输出只在目标窗口聚焦时执行。切到预览会暂停真实输入，切回游戏后等待新音符进入。暂停、失焦、最小化或退出会取消待执行事件并释放程序按住的键。
+预览窗口聚焦时：`1` 特征图、`2` 原图标注、`3` 过滤像素、`4` 原始捕捉、`[` / `]` 调节延迟 −/+10ms、空格暂停、`Q` / `Esc` 退出。
 
 ## 校准与工作方式
 
-### 顶部观察线与下落延迟
+### 顶部双线识别、MuMu 顶栏补偿与运动模型
 
-顶部检测默认使用参考画面 y=34～200 的中央梯形区域，虚拟观察线为 y=160。音符中心跨过观察线后，按 `--delay-ms` 安排输入；这条线不是游戏底部判定线。
-
-轨道位置由固定透视模型投影。以下坐标均以 1600×900 为基准，随画面尺寸缩放，要求正确裁剪完整游戏画面：
+顶部模式默认在参考画面 `top_band`（CLI 默认 `80～240`，`config.example.toml` 为 `80～260`）中央梯形区域做单次颜色分割与连通域检测，音符在预识别线 `y=160` 记录跨线时间，在确认线 `y=200` 确认后安排输入。到期时刻仍以预识别线跨线时刻加延迟计算，设为 `--confirmation-y 0` 可退回单线。
 
 | 参数 | 默认值 | 用途 |
 | --- | --- | --- |
-| `--top-band Y1 Y2` | `34 200` | 顶部检测范围 |
-| `--observation-y` | `160` | 顶部观察线高度 |
-| `--lane-spacing` | `43` | 观察线处轨道间距 |
+| `--top-band Y1 Y2` | `80 240` | 顶部检测范围（双线模式建议下界 ≥ 240～260） |
+| `--observation-y` | `160` | 预识别线，延迟校准起点 |
+| `--confirmation-y` | 自动（200） | 确认线；设为 `0` 关闭双线 |
+| `--lane-spacing` | `43` | 观察线轨距；MuMu 顶栏窗口自动换算 |
 | `--judgment-y` | `738.52` | 配置的底部判定线高度 |
-| `--key-x` | `243 434 619 800 983 1169 1353` | 底部七键预览标记位置 |
+| `--key-x` | `243 434 619 800 983 1169 1353` | 底部七键 x 坐标（1600 宽基准） |
 
-修改观察线高度后需重新校准间距和延迟；底部字母标记不会修改 MuMu 键位映射。
+- **MuMu 顶栏纵横向统一补偿**：窗口标题含 `MuMu`、`touch-size` 为 16∶9、未指定 `--crop` 且客户区多出高度占总高 1.5%～8% 时，`frame_geometry()` 将 `top_band`、`observation_y`、`confirmation_y`、`judgment_y` 与消失点统一映射到真实 16∶9 游戏坐标系，避免顶栏导致观察线在游戏内上移和窗口缩放引起延迟漂移。启动日志 `[geometry]` 会打印实际换算后的 `pitch`、`obs_y`、`conf_y`、`vanishing_y`。若存在上下黑边或侧栏，请改用 `--crop` 并重新核对延迟。
+- **高精度定时与防抖**：调度线程启用 Windows 1ms 系统时钟分辨率（`timeBeginPeriod(1)`）并在到期前最后 3ms 自旋等待，显著降低 Windows 默认 ~15.6ms 唤醒抖动；跟踪器对 DWM 重复静止帧去重，防止跨线时间戳后移。
+- **指数透视曲线与掉帧补判**：速度估计与断帧回推采用 GBP 垂直指数透视模型 `log(y - spawn_y)`；普通点击与独立 flick 均支持停滞/掉帧补判（延迟 ≥ 200ms 且超过 120ms 无新帧时校验稳定轨迹）。
+- **相邻双押拆分与双押尾 flick**：相邻两轨同色音符（含双押 flick/tap/hold）因宽度重叠合并为一个连通域时自动按两轨中心拆分；双押尾 flick 排除已占用长押并按最近距离消歧。
+- **长押与滑条**：默认 `--green-gap-ms 60`、`--green-tail-release-ms 0`、`--max-hold-ms 15000`、`--flick-tail-guard-ms 250`。触摸模式下直线长押尾可提前确认释放；gap 回退不再在已偏晚的 gap 时刻上重复叠加尾缓冲。
 
-先用低密度普通音符校准：整体偏 Fast 时增大延迟，整体偏 Late 时减小延迟。热键同步调整待执行事件，tap 与 flick 保留初始延迟差，不改变已按下按键的保持时长。
-
-### 底部辅助测量
-
-开启预览后，程序尝试匹配同轨的顶部与底部跨线事件，估计下落时间。默认底部范围为 `--bottom-band 650 775`，检测线位于配置判定线上方 `--bottom-offset 24` 像素，并外推剩余时间。
-
-只有位于人工延迟 ±`--measure-tolerance-ms`（默认 250ms）且能唯一匹配的事件才被采纳。`waiting` 表示尚无有效匹配，不代表顶部输入没有运行。可在稀疏谱面、dry-run 预览中检查候选框、轨道映射和延迟范围。
-
-测量不会自动修改输入延迟，也不包含可靠的模拟器输入响应补偿；底部特效、音符消失和速度变化会影响结果。顶部模式的判定线是固定配置；`--region full` 才使用全谱面检测和自动判定线识别。
-
-### 长押与 flick
-
-- 绿色长押通过节点跨线及连接带消失判断按下和释放；黄色长押节点沿用相同机制。
-- 换轨采用相邻双键保持。后续普通音符需要旧轨时，满足轨迹已离开的条件才释放旧键并点击；非相邻交接重叠时间由 `--slide-overlap-ms` 控制，默认 30ms。
-- 绿色消失防抖为 `--green-gap-ms 60`，长押保护超时为 `--max-hold-ms 15000`。
-- 普通长押尾额外延后 `--green-tail-release-ms 30` 再松键，可在 0～200ms 内调整；适用于同轨和换轨长押，不改变普通点击或 flick 尾释放间隔。仍提前松键时可试 40～50ms；过大会影响后续同轨音符。此缓冲不替代绿色消失防抖，也不能补救持续漏检。
-- 粉色节点下方连接绿色轨迹且唯一关联当前长押时，按长押尾 flick 处理，触发宏后等待 `--flick-tail-release-ms 30` 再释放长押。
-- 普通点击和宏键保持时间分别为 `--hold-ms`、`--flick-hold-ms`，均默认 30ms。宏键保持时间不等于模拟器实际滑动时长。
+校准时先关闭随机偏移并用低密度谱面测试：整体偏 FAST 增大延迟，整体偏 SLOW/LATE 减小延迟。开启 `--preview` 时可使用底部辅助测速（`--bottom-band 650 775`、`--bottom-offset 24`）作为参考，但程序不会自动修改延迟。
 
 ## 可选：随机时间偏移
 
@@ -281,93 +161,88 @@ uv run python -m auto_gbp.live_preview --send-keys --test-key r
 uv run python -m auto_gbp.live_preview --send-keys --timing-jitter --jitter-mean-ms 5 --jitter-sigma-ms 21.5
 ```
 
-默认关闭。开启后，从截断于 [−83,+100]ms 的正态分布采样并叠加到基础延迟。`--jitter-mean-ms` 设置均值 μ，`--jitter-sigma-ms` 设置标准差 σ；σ=0 时为固定偏移。`--jitter-seed 42` 可复现相同事件调用顺序下的采样。
+默认关闭。开启后从截断于 `[−83, +100]ms` 的正态分布采样并叠加到基础延迟（`σ=0` 为固定偏移，`--jitter-seed` 可复现采样）。按 Perfect `[−33, +50]ms` 计算，默认 `μ=+5, σ=21.5` 对普通点击/长押头的理论 Perfect 比例约 94.33%（假设基础误差为零）。
 
-按 Perfect [−33,+50]ms 计算，默认 μ=5、σ=21.5 的理论 Perfect 比例约 94.33%。该比例假设基础延迟已校准，不保证实测结果；均值 +5ms 也不代表每次偏移都为正或 Great 主要偏 Late。
+- **关闭随机偏移时**：所有音符与动作均不施加偏移或上下限钳制（偏移严格为 0）。
+- **开启随机偏移时**，按音符类型约束最终偏移：
 
-普通音符和独立 flick 各采样一次，同一长押共用原始采样值，但不同动作按下表限制最终偏移。热键改变基础延迟，不重新采样。密集音符可能因独立偏移改变输入顺序，排查漏键时建议关闭随机偏移。
-
-### 按音符判定窗口限制偏移
-
-依据用户提供的判定表，滑条节点的 PERFECT 为 [0,+200]ms，滑条尾 flick 为 [0,+100]ms，不允许提前。当前策略如下，均相对于人工校准后的计划时间：
-
-| 动作 | 偏移策略 |
+| 动作 | 开启随机偏移时的策略 |
 | --- | --- |
-| 普通点击、独立 flick、长押头 | 原有配置不变；随机偏移关闭时为 0 |
-| 换轨节点按下、配对旧键交接 | 将共享偏移限制为 +20～+60ms；关闭随机偏移时为 +20ms，原交接重叠间隔不变 |
-| 普通长押尾 | 共享偏移限制为 0～+20ms，另加释放缓冲；默认缓冲 30ms 时额外延后合计 30～50ms |
-| 长押尾 flick | 共享偏移限制为 +20～+50ms；关闭随机偏移时为 +20ms，触发后按原释放间隔松键 |
+| 普通点击、长押头 | 从正态分布各采样一次（同一长押共享原始采样） |
+| 独立 flick | 不采样，保持 `offset=+0.0ms` |
+| 换轨节点按下、配对旧键交接（仅键盘） | 将共享偏移限制在 `+20～+60ms`，保持原有重叠间隔 |
+| 普通长押尾 | 将共享偏移限制在 `0～+20ms`（另加 `green-tail-release-ms`） |
+| 长押尾 flick | 不继承长押随机值，限制在 `+20～+50ms`（触摸模式固定为 `+20ms`） |
 
-当前不能可靠区分直条与斜条的尾 flick，因此选择两类 PERFECT 窗口交集 [0,+67]ms 内的保守范围，并留出部分误差空间。普通长押尾的时间基准仍是视觉消失估计，不是已知的真实谱面尾时刻；这些限制只约束计划偏移，不能保证游戏判定。flick 宏自身的响应和滑动时长仍需在 MuMu 中校准，程序的宏键保持时长不等同于滑动时长。
+## 判定日志监测、日志格式与排错
 
-上述安全偏移在关闭随机偏移时也生效。94.33% 理论比例仅对应普通点击/独立 flick 的原始分布，不代表整曲或其他音符类型的 PERFECT 比例。
+### 判定日志监测
 
-## 排错与性能
+在 TUI「判定日志」页开启，或命令行加 `--judgment-monitor --key-log`。默认区域 `--judgment-roi 640 580 320 110`（1600×900 基准）。
 
-### 日志含义
+- 无预览的 top/bottom 模式利用 Windows 裁剪区域在单次屏幕传输中仅复制音符区和判定文字区；判定线程默认上限 60 FPS，本帧音符处理和调度完成后唤醒，队列仅保留最新帧，暂停/失焦/最小化时停止采样。
+- 内置真实截图模板 **MISS、PERFECT、GREAT**（暂不含 GOOD/BAD/FAST/SLOW），可用 `--judgment-templates 目录` 替换。连续两帧匹配确认后记录一次 `[judgment]`，作为定位 Miss/Great 时段的辅助日志，不等同于游戏结算统计。
 
-`--key-log` 才会记录成功按键发送及随机偏移。日志异步输出，队列满时丢弃日志，不阻塞按键调度。
+### 运行日志与导出
 
-| 日志 / 指标 | 含义 |
-| --- | --- |
-| `[cross]` / `[flick-cross]` | 检测到跨线事件并安排输入 |
-| `[dry-run]` | 模拟执行，没有发送真实输入 |
-| `[send-down]` / `[send-up]` | 已提交按下 / 释放，不保证游戏命中 |
-| `[skip]` / `[send-error]` | 跳过输入 / 发送失败 |
-| `enqueue-late-p95` | 最近事件入队时已超过计划时间的第 95 百分位 |
-| `send-late-p95` | 最近事件执行晚于计划时间的第 95 百分位；dry-run 为模拟执行 |
-| `skip-held` / `expired` | 因长押占用而跳过 / 因过期跳过的累计次数 |
-| `log-dropped` | 日志拥堵或写入失败导致的丢弃数 |
+日志异步输出，队列满时丢弃而不阻塞调度线程。按 **`Ctrl+Shift+F12`** 可随时弹出保存框导出当前已记录的 key 日志（包含 `[session]`、`[touch-sent]`、`[send-down]`、`[send-up]`、`[dry-run]`、`[tail-plan]`、`[judgment]`、`[control]`、`[delay]` 等，不含逐帧识别或 `[status]`）。
 
-无预览模式约每两秒打印状态。lateness 不是游戏的 Fast/Late 判定，也不包含随机偏移本身。
+- 开启 `--timing-jitter` 时，不再输出独立的 `[timing-offset]` 刷屏行，而是将实际偏移直接内联在事件日志的 `offset=+X.Xms` 字段中（每帧 `hold-move` 和普通 `up` 不输出）；`[session]` 行记录 `jitter=on(...)` / `jitter=off`。
+- 无预览模式约每 2 秒输出一行 `[status]`，展示 FPS、`cap/cv/gap` 与 `frame_p95`、`enqueue-late-p95`、`send-late-p95`、`skip-held`、`expired`、`log-dropped`；开启随机偏移时末尾附带 `offset:均值[最小..最大](n=采样数)`（仅统计真实采样的点击与长押头）。
+- 每行末尾 `t_ms` 共用同一 `perf_counter` 起点；触摸日志附带 `due_ms`、`target_lane`、`pointer` 与 Android 坐标 `x/y`。
 
 ### 常见问题
 
-- **手动按键有效，程序无效：** 确认带有 `--send-keys`、MuMu 聚焦且映射启用。默认 `vk` 是当前实测可用方式，`--input-mode scan` 仅用于对照；还需检查模拟器与脚本权限等级是否一致。
-- **漏键：** 先关闭随机偏移，保持已校准延迟，检查 `skip-held`、`expired` 和发送迟到指标。指标低但仍漏判时，应检查视觉漏检或模拟器宏，不应直接增大延迟。
-- **预览帧率低：** 去掉 `--preview`。实际输出优先用默认顶部模式；`--fps` 只是上限，不保证处理或游戏达到该帧率。
-- **仍有性能瓶颈：** 可试 `--process-width 640`，但远处小音符识别可能变差；预览可调 `--preview-width 800`。全谱面 `--region full` 会增加开销并改变候选集合。
-- **换轨或尾 flick miss：** 双键交接不等同于同一触点连续拖动，宏也未必能接管原触点；增加重叠时间不一定有效。
+- **手动输入有效、程序无效**：确认开启 `--send-keys`、MuMu 在前台且权限等级一致；触摸模式请先用 `adb_gbp_touch` 独立测试确认 ADB 与 `scrcpy-server` 连通。
+- **漏键或判定偏移**：先关闭随机偏移，检查 `[status]` 中的 `send-late-p95`、`skip-held`、`expired` 及 `[geometry]` 中的换算参数；排查漏判建议导出 `Ctrl+Shift+F12` 日志或使用 `devtools` 录屏离线回放。
+- **性能瓶颈**：关闭 `--preview`；可调整 `--cv-threads`（默认 2，小区域并非越大越快）或降低 `--process-width`（过低会影响远处小音符识别）。
 
-## 离线截图分析
+## 离线工具
+
+### 独立采集、回放与测评（`devtools`）
+
+`devtools/` 提供独立的录制、回放、算法对比与回归检查工具，数据默认输出到已忽略的 `devtools/data/` 与 `devtools/runs/`，详细用法见 [devtools/README.md](devtools/README.md)：
+
+```powershell
+uv run python -m devtools.capture --seconds 120 --output devtools/data/song01
+uv run python -m devtools.replay devtools/data/song01 --output devtools/runs/baseline01
+uv run python -m unittest devtools.checks
+```
+
+### 单张/目录截图离线分析
 
 ```powershell
 uv run python -m auto_gbp.detect_notes path/to/screenshots --output output
-uv run python -m auto_gbp.detect_notes path/to/green.jpg --output output/green
 ```
 
-截图需自行准备，将上述路径替换为本地截图目录或文件。目录输入按文件名分别保存结果，主要输出：
+主要输出 `04_overlay.png`（候选框与判定线）、`06_relevant_only.png`（过滤像素）、`08_features.png`（纯色特征）、`09_judgment_mask.png` 与 `notes.json`。
 
-| 输出 | 内容 |
-| --- | --- |
-| `04_overlay.png` | 原图候选框与判定线标注 |
-| `06_relevant_only.png` | 过滤后的原始像素 |
-| `08_features.png` | 纯色重建的音符与长押路径 |
-| `09_judgment_mask.png` | 判定线检测掩码 |
-| `notes.json` | 候选音符、连接关系和判定线数据 |
+## 项目结构与开发
 
-其余编号图片用于查看谱面区域、颜色掩码及中间结果。离线判定线检测失败时返回 `null`；候选与路径连接不等同于完整谱面语义。
-
-## 项目结构
-
-| 文件 | 职责 |
-| --- | --- |
-| `auto_gbp/live_preview.py` | 窗口捕捉、运行参数、预览与热键 |
-| `auto_gbp/detect_notes.py` | OpenCV 候选筛选、轨迹特征与离线分析 |
-| `auto_gbp/tap_output.py` | 跨帧跟踪、长押状态、输入调度与时间偏移 |
-| `auto_gbp/runtime_log.py` | 有界异步日志 |
-
-测试代码（`tests/`、`test_*.py`、`*_test.py`）、测试截图（`test_pic/`）、分析输出（`output/`）、`cmd.txt`、虚拟环境、缓存和日志由 `.gitignore` 排除，仅留在本地，不随仓库分发。
-
-```powershell
-uv run python -m auto_gbp.live_preview --help
-uv run python -m auto_gbp.detect_notes --help
+```text
+auto-gbp/
+├── auto_gbp/                  # 主项目 Python 包
+│   ├── live_preview.py        # 窗口捕捉、参数解析、主循环、预览与热键
+│   ├── detect_notes.py        # OpenCV 颜色分割、音符/双押拆分、绿条轨迹与离线分析
+│   ├── geometry.py            # 16:9 透视投影与 MuMu 顶栏纵横向统一补偿
+│   ├── tap_output.py          # 跨帧指数曲线跟踪、长押状态机、键盘调度与正态偏移
+│   ├── touch_output.py        # 多点触摸滑条控制器与手势调度器（含 flick 驻留/错峰）
+│   ├── region_capture.py      # Windows 合并裁剪区高效抓屏
+│   ├── judgment_monitor.py    # 判定文字模板匹配监测线程
+│   ├── judgment_templates/    # 内置 MISS / PERFECT / GREAT 模板
+│   ├── runtime_log.py         # 有界异步日志与 Ctrl+Shift+F12 导出
+│   ├── launcher.py            # TOML 配置读写、校验与 plain 菜单
+│   └── launcher_tui.py        # Textual 终端设置界面
+├── devtools/                  # 独立录制、离线回放、测评与回归检查
+├── adb_gbp_touch/             # ADB 多点触摸 Git 子模块
+├── config.example.toml        # 配置示例
+├── pyproject.toml             # 项目依赖
+└── README.md
 ```
+
+- **升级子模块**：先在 `adb_gbp_touch` 仓库提交并推送，再在主仓库 `git add adb_gbp_touch` 提交新指针；显式拉取上游更新使用 `git submodule update --remote adb_gbp_touch`。
+- **本地文件忽略**：`tests/`、`config.toml`、`tools/`、`debug/`、`output/`、`test_pic/`、`devtools/data/`、`devtools/data_backup/`、`devtools/runs/` 与 `*.log` 均已通过 `.gitignore` 排除。本地已有 `tests/` 时可运行 `uv run python -m unittest discover -s tests`。
 
 ## 已知限制
 
-这是依赖固定布局和人工延迟的原型，不是硬实时输入系统。背景特效、漏帧、高密度同轨音符、交叉长押和下落速度变化均可能导致误判。
-
-不支持遮挡或最小化后的后台捕捉。绿色换轨、长押尾 flick 及并行宏仍需实际曲目验证；暂停或退出可以释放程序按键，但不能保证中止 MuMu 已启动的内部宏。
-
-请仅在比赛规则和游戏使用规则允许的环境中使用。
+这是依赖固定布局和人工延迟的原型，不是硬实时输入系统。背景特效、严重掉帧、极高密度同轨音符、复杂交叉长押和变速谱面仍可能导致误判。不支持遮挡或最小化后的后台捕捉。请仅在允许的环境下使用。

@@ -10,35 +10,98 @@ from .launcher import edit_value, fields, save_config, validate
 
 
 GROUPS = [
-    ('常用', 'general', ['title', 'hwnd', 'send_keys', 'key_log', 'no_preview', 'delay_ms', 'input_mode', 'region']),
-    ('触摸输入', 'touch', ['output_backend', 'adb_path', 'adb_serial', 'touch_server', 'touch_size', 'touch_delay_ms',
+    ('常用', 'general', ['title', 'hwnd', 'output_backend', 'send_keys', 'key_log',
+                       'no_preview', 'region', 'touch_delay_ms', 'delay_ms']),
+    ('触摸输入', 'touch', ['adb_path', 'adb_serial', 'touch_server', 'touch_size',
                          'touch_flick_delay_ms', 'touch_flick_duration_ms', 'touch_flick_distance']),
-    ('底部识别', 'lower', ['bottom_delay_ms', 'bottom_flick_delay_ms', 'lower_band', 'lower_observation_y']),
-    ('长押', 'holds', ['green_holds', 'green_slides', 'green_tail_release_ms', 'green_gap_ms', 'slide_overlap_ms', 'max_hold_ms']),
-    ('Flick', 'flick', ['flicks', 'flick_delay_ms', 'flick_hold_ms', 'flick_tail_guard_ms', 'flick_tail_release_ms']),
+    ('识别与性能', 'upper', ['top_band', 'observation_y', 'confirmation_y', 'lane_spacing',
+                           'fps', 'process_width', 'cv_threads']),
+    ('长押与滑条', 'holds', ['green_holds', 'green_slides', 'green_tail_release_ms',
+                           'green_gap_ms', 'max_hold_ms']),
+    ('Flick', 'flick', ['flicks', 'flick_tail_guard_ms',
+                        'flick_delay_ms', 'flick_hold_ms', 'flick_tail_release_ms']),
     ('随机偏移', 'jitter', ['timing_jitter', 'jitter_mean_ms', 'jitter_sigma_ms', 'jitter_seed']),
+    ('判定日志', 'judgments', ['judgment_monitor', 'judgment_roi', 'judgment_fps',
+                             'judgment_threshold', 'judgment_templates']),
+    ('底部识别', 'lower', ['bottom_delay_ms', 'bottom_flick_delay_ms',
+                         'lower_band', 'lower_observation_y']),
 ]
-LABELS = {'title': '窗口标题', 'hwnd': '窗口句柄（可选）', 'send_keys': '发送真实按键',
-          'key_log': '按键日志', 'no_preview': '显示预览', 'delay_ms': '基础延迟 / ms',
-          'input_mode': '输入模式', 'green_holds': '绿色长押', 'green_slides': '实验性换轨',
-          'green_tail_release_ms': '普通尾释放缓冲 / ms', 'green_gap_ms': '轨迹消失确认 / ms',
-          'slide_overlap_ms': '换轨重叠 / ms', 'max_hold_ms': '最长保持 / ms',
-          'flicks': 'Flick 宏输入', 'flick_delay_ms': '独立 Flick 延迟 / ms',
-          'flick_hold_ms': '宏键保持 / ms', 'flick_tail_guard_ms': '尾 Flick 保护 / ms',
-          'flick_tail_release_ms': '宏触发后释放 / ms', 'timing_jitter': '启用随机偏移',
-          'jitter_mean_ms': '均值 μ / ms', 'jitter_sigma_ms': '标准差 σ / ms',
-          'jitter_seed': '随机种子（可选）', 'no_hotkeys': '启用全局快捷键'}
-LABELS.update({'region': '识别模式', 'delay_ms': '顶部 / 全图延迟 / ms',
-               'output_backend': '输入后端', 'adb_path': 'ADB 路径', 'adb_serial': '本地 ADB 地址',
-               'touch_server': 'scrcpy 3.3.3 服务端路径', 'touch_size': 'Android 当前宽 高',
-               'touch_delay_ms': '触摸独立延迟 / ms', 'send_keys': '发送真实输入（键盘/触摸）',
-               'touch_flick_delay_ms': '触摸 Flick 延迟 / ms（可选）',
-               'touch_flick_duration_ms': '触摸 Flick 滑动时长 / ms',
-               'touch_flick_distance': '触摸 Flick 向上距离 / 900 高基准',
-               'bottom_delay_ms': '底部延迟 / ms（需校准）',
-               'bottom_flick_delay_ms': '底部 Flick 延迟 / ms（可选）',
-               'lower_band': '底部识别范围 Y1 Y2', 'lower_observation_y': '底部观察线 Y'})
+
+LABELS = {
+    'title': '窗口标题',
+    'hwnd': '窗口句柄（可选）',
+    'output_backend': '输入后端',
+    'send_keys': '发送真实输入（键盘 / 触摸）',
+    'key_log': '记录输入日志',
+    'no_preview': '显示调试预览',
+    'region': '识别模式',
+    'touch_delay_ms': '触摸延迟 / ms（触摸模式生效）',
+    'delay_ms': '[仅键盘] 顶部 / 全图延迟 / ms',
+    'adb_path': 'ADB 路径',
+    'adb_serial': '本地 ADB 地址',
+    'touch_server': 'scrcpy 3.3.3 服务端路径',
+    'touch_size': 'Android 横屏分辨率（宽 高）',
+    'touch_flick_delay_ms': '触摸 Flick 延迟 / ms（可选）',
+    'touch_flick_duration_ms': '触摸 Flick 滑动时长 / ms',
+    'touch_flick_distance': '触摸 Flick 向上距离（900 高基准）',
+    'top_band': '顶部识别范围 Y1 Y2（游戏 900 高基准）',
+    'observation_y': '预识别线 Y（自动扣除 MuMu 顶栏）',
+    'confirmation_y': '确认线 Y（0 为单线，留空自动 200）',
+    'lane_spacing': '预识别线轨距（默认 43，MuMu 自动校准）',
+    'fps': '采集帧率上限 / FPS',
+    'process_width': '识别缩放宽度 / px',
+    'cv_threads': 'OpenCV 线程数',
+    'green_holds': '启用绿色长押',
+    'green_slides': '启用滑条追踪（触摸连续滑 / 键盘换轨）',
+    'green_tail_release_ms': '普通长押尾额外缓冲 / ms',
+    'green_gap_ms': '绿带消失确认 / ms（兜底松手）',
+    'max_hold_ms': '最长按住保护 / ms',
+    'flicks': '启用 Flick 识别与输出',
+    'flick_tail_guard_ms': '尾 Flick 保护期 / ms',
+    'flick_delay_ms': '[仅键盘] 独立 Flick 延迟 / ms（可选）',
+    'flick_hold_ms': '[仅键盘] Flick 宏键按住时长 / ms',
+    'flick_tail_release_ms': '[仅键盘] 尾 Flick 后释放长押间隔 / ms',
+    'timing_jitter': '启用随机偏移',
+    'jitter_mean_ms': '均值 μ / ms',
+    'jitter_sigma_ms': '标准差 σ / ms',
+    'jitter_seed': '随机种子（可选）',
+    'judgment_monitor': '监测画面判定字样',
+    'judgment_roi': '判定区域 X Y 宽 高（1600×900）',
+    'judgment_fps': '判定采样频率 / FPS',
+    'judgment_threshold': '判定模板匹配阈值',
+    'judgment_templates': '自定义判定模板目录（可选）',
+    'bottom_delay_ms': '[仅键盘] 底部模式延迟 / ms',
+    'bottom_flick_delay_ms': '[仅键盘] 底部模式 Flick 延迟 / ms（可选）',
+    'lower_band': '底部识别范围 Y1 Y2',
+    'lower_observation_y': '底部观察线 Y',
+    # Advanced / legacy / preview-only settings
+    'no_hotkeys': '启用全局快捷键',
+    'crop': '手动裁剪区域 X Y 宽 高（可选）',
+    'judgment_y': '底部判定线 Y（900 高基准）',
+    'key_x': '七轨底部 X 坐标（1600 宽基准）',
+    'hold_ms': '普通点击按住时长 / ms',
+    'input_mode': '[仅键盘] 键盘输入方式（vk / scan）',
+    'slide_overlap_ms': '[仅键盘] 滑条换轨重叠 / ms',
+    'preview_width': '[仅预览] 预览窗口宽度 / px',
+    'bottom_band': '[仅预览] 底部测速检测范围 Y1 Y2',
+    'bottom_offset': '[仅预览] 底部测速线距判定线距离',
+    'measure_tolerance_ms': '[仅预览] 底部测速匹配容差 / ms',
+}
+
 INVERT = {'no_preview', 'no_hotkeys'}
+KEYBOARD_ONLY = {
+    'delay_ms', 'input_mode', 'slide_overlap_ms',
+    'flick_delay_ms', 'flick_hold_ms', 'flick_tail_release_ms',
+    'bottom_delay_ms', 'bottom_flick_delay_ms',
+}
+TOUCH_ONLY = {
+    'adb_path', 'adb_serial', 'touch_server', 'touch_size',
+    'touch_delay_ms', 'touch_flick_delay_ms', 'touch_flick_duration_ms', 'touch_flick_distance',
+}
+PREVIEW_ONLY = {'preview_width', 'bottom_band', 'bottom_offset', 'measure_tolerance_ms'}
+BOTTOM_ONLY = {'bottom_delay_ms', 'bottom_flick_delay_ms', 'lower_band', 'lower_observation_y'}
+JITTER_ONLY = {'jitter_mean_ms', 'jitter_sigma_ms', 'jitter_seed'}
+JUDGMENT_ONLY = {'judgment_roi', 'judgment_fps', 'judgment_threshold', 'judgment_templates'}
 
 
 class ConfirmInput(ModalScreen[bool]):
@@ -53,7 +116,7 @@ class ConfirmInput(ModalScreen[bool]):
     def compose(self) -> ComposeResult:
         with Vertical(id='confirm-box'):
             yield Label('确认发送真实输入', markup=False)
-            yield Static('请确认窗口与输入后端。触摸模式需确认 ADB 实例和 Android 分辨率，Flick 及换轨开关也适用于触摸。', markup=False)
+            yield Static('请确认窗口与输入后端。触摸模式需确认 ADB 实例和 Android 分辨率，Flick 及滑条开关也适用于触摸。', markup=False)
             with Horizontal():
                 yield Button('返回设置', id='back')
                 yield Button('确认启动', id='confirm', variant='warning')
@@ -78,6 +141,7 @@ class SettingsApp(App[list[str] | None]):
     TabbedContent { height: 1fr; }
     TabPane { padding: 0 1; }
     .field { height: auto; min-height: 5; padding: 0 1; margin-bottom: 1; border-bottom: solid $panel; }
+    .field.inactive { opacity: 0.45; }
     .field-row { height: 3; align-vertical: middle; }
     .field-row Label { width: 2fr; content-align: left middle; height: 3; }
     .field-row Input, .field-row Select { width: 3fr; }
@@ -94,18 +158,18 @@ class SettingsApp(App[list[str] | None]):
         self.path = path
         self.schema = fields()
         known = {key for _, _, keys in GROUPS for key in keys}
-        self.groups = GROUPS + [('高级', 'advanced', [key for key in self.schema if key not in known])]
+        self.groups = GROUPS + [('高级/旧项', 'advanced', [key for key in self.schema if key not in known])]
 
     def compose(self) -> ComposeResult:
         yield Header()
-        yield Static(f'配置：{self.path}  |  Tab 切换 · 空格切换开关 · 鼠标点击', id='path', markup=False)
+        yield Static(f'配置：{self.path}  |  Tab 切换 · 空格切换开关 · 灰显项在当前模式下不生效', id='path', markup=False)
         with TabbedContent(id='tabs'):
             for title, group_id, keys in self.groups:
                 with TabPane(title, id=group_id):
                     with VerticalScroll():
                         for key in keys:
                             action, value = self.schema[key], self.values[key]
-                            with Vertical(classes='field'):
+                            with Vertical(classes='field', id='field-' + key):
                                 with Horizontal(classes='field-row'):
                                     yield Label(LABELS.get(key, key.replace('_', '-')), markup=False)
                                     widget_id = 'setting-' + key
@@ -128,6 +192,37 @@ class SettingsApp(App[list[str] | None]):
             yield Button('运行', id='run', variant='primary')
             yield Button('保存并运行', id='save-run', variant='success')
         yield Footer()
+
+    def on_mount(self):
+        self.sync_active_fields()
+
+    def on_select_changed(self, event: Select.Changed):
+        if event.select.id in ('setting-output_backend', 'setting-region'):
+            self.sync_active_fields()
+
+    def on_switch_changed(self, event: Switch.Changed):
+        if event.switch.id in ('setting-no_preview', 'setting-timing_jitter', 'setting-judgment_monitor'):
+            self.sync_active_fields()
+
+    def sync_active_fields(self):
+        """Dim settings that do not take effect under the current backend/mode."""
+        backend = self.query_one('#setting-output_backend', Select).value
+        region = self.query_one('#setting-region', Select).value
+        preview_on = self.query_one('#setting-no_preview', Switch).value
+        jitter_on = self.query_one('#setting-timing_jitter', Switch).value
+        judgment_on = self.query_one('#setting-judgment_monitor', Switch).value
+        inactive = set()
+        inactive |= KEYBOARD_ONLY if backend == 'touch' else TOUCH_ONLY
+        if not preview_on:
+            inactive |= PREVIEW_ONLY
+        if region != 'bottom':
+            inactive |= BOTTOM_ONLY
+        if not jitter_on:
+            inactive |= JITTER_ONLY
+        if not judgment_on:
+            inactive |= JUDGMENT_ONLY
+        for key in self.schema:
+            self.query_one('#field-' + key, Vertical).set_class(key in inactive, 'inactive')
 
     def collect(self):
         result = dict(self.values)

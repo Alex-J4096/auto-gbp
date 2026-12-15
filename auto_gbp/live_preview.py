@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
+from collections import deque
 import ctypes
 from ctypes import wintypes
 import sys
@@ -14,12 +15,14 @@ import mss
 import numpy as np
 
 from .detect_notes import analyze_frame, analyze_top_frame, detect_bottom_blue, draw_bottom_keys
-from .tap_output import CrossingTracker, TapScheduler, DelayEstimator, Keyboard, GreenHoldController, SlidingHoldController
+from .geometry import LaneGeometry, frame_geometry
+from .tap_output import (CrossingTracker, TapScheduler, DelayEstimator, Keyboard,
+                         GreenHoldController, SlidingHoldController, lane_projection)
 
 
 class GlobalHotkeys:
     """Register function keys on the capture thread without a preview window."""
-    ACTIONS = {1: -50, 2: 50, 3: -10, 4: 10, 5: "pause", 6: "exit"}
+    ACTIONS = {1: -50, 2: 50, 3: -10, 4: 10, 5: "pause", 6: "exit", 7: "export-keys"}
 
     def __init__(self, user):
         self.user, self.registered = user, []
@@ -30,8 +33,10 @@ class GlobalHotkeys:
         try:
             for hotkey_id in self.ACTIONS:
                 # F6..F11; MOD_NOREPEAT prevents held keys making large jumps.
-                if not user.RegisterHotKey(None, hotkey_id, 0x4000, 0x74 + hotkey_id):
-                    raise RuntimeError(f"F{hotkey_id + 5} 快捷键被占用；可加 --no-hotkeys 禁用全局快捷键")
+                modifiers = 0x4006 if hotkey_id == 7 else 0x4000
+                label = 'Ctrl+Shift+F12' if hotkey_id == 7 else f'F{hotkey_id + 5}'
+                if not user.RegisterHotKey(None, hotkey_id, modifiers, 0x74 + hotkey_id):
+                    raise RuntimeError(f"{label} 快捷键被占用；可加 --no-hotkeys 禁用全局快捷键")
                 self.registered.append(hotkey_id)
         except Exception:
             self.close()
@@ -106,17 +111,88 @@ def capture_region(user, hwnd, crop):
     return {"left": origin.x + x, "top": origin.y + y, "width": w, "height": h}
 
 
-def capture_top_only(capture, region, process_width, band):
+class FramePacer:
+    """Keep a continuous deadline instead of adding oversleep to every frame."""
+    def __init__(self, fps):
+        self.period = 1 / fps
+        self.deadline = None
+
+    def remaining(self, now):
+        if self.deadline is None:
+            self.deadline = now
+        elif now - self.deadline > 4 * self.period:
+            self.deadline = now - self.period
+        self.deadline += self.period
+        return max(0., self.deadline - now)
+
+
+class FrameTiming:
+    """Rolling elapsed-time rate; report long intervals instead of averaging 1/dt."""
+    def __init__(self):
+        self.samples = deque()
+        self.stages = deque()
+        self.last_ended = None
+
+    def add(self, captured, start=None, ended=None):
+        self.samples.append(captured)
+        cap = 0. if start is None else (captured - start) * 1000
+        processing = 0. if ended is None else (ended - captured) * 1000
+        gap = 0. if start is None or self.last_ended is None else (start - self.last_ended) * 1000
+        self.stages.append((cap, processing, gap))
+        self.last_ended = ended
+        while len(self.samples) > 2 and captured - self.samples[0] > 2:
+            self.samples.popleft()
+            self.stages.popleft()
+
+    def stage_summary(self):
+        if not self.stages:
+            return ''
+        cap, processing, gap = np.percentile(self.stages, 95, axis=0)
+        return f'cap_p95:{cap:.1f}ms cv_p95:{processing:.1f}ms gap_p95:{gap:.1f}ms'
+
+    def summary(self):
+        if len(self.samples) < 2:
+            return 0., 0.
+        elapsed = self.samples[-1] - self.samples[0]
+        rate = (len(self.samples) - 1) / max(elapsed, 1e-6)
+        intervals = np.diff(self.samples) * 1000
+        return rate, float(np.percentile(intervals, 95))
+
+
+def capture_top_only(capture, region, process_width, band, monitor=None):
     """Grab only the central top band, retaining full-game coordinate geometry."""
     width, height = region["width"], region["height"]
     sx, sy = width / 1600, height / 900
     half = 40 + 1.03 * band[1]
     x1, x2 = max(0, round((800 - half) * sx)), min(width, round((800 + half) * sx) + 1)
     y1, y2 = round(band[0] * sy), min(height, round(band[1] * sy) + 1)
-    small_region = {"left": region["left"] + x1, "top": region["top"] + y1,
-                    "width": x2 - x1, "height": y2 - y1}
-    pixels = np.asarray(capture.grab(small_region))[:, :, :3].copy()
-    captured = time.perf_counter()
+    # A single screen read supplies both consumers. Keep the original note crop
+    # and resize geometry, even when the captured rectangle extends below it.
+    bounds = monitor.capture_bounds(width, height) if monitor else None
+    gx1, gy1, gx2, gy2 = x1, y1, x2, y2
+    if bounds:
+        jx1, jy1, jx2, jy2 = bounds
+        gx1, gy1 = min(x1, jx1), min(y1, jy1)
+        gx2, gy2 = max(x2, jx2), max(y2, jy2)
+    if hasattr(capture, 'grab_regions'):
+        regions = [dict(left=region['left']+x1, top=region['top']+y1,
+                        width=x2-x1, height=y2-y1)]
+        if bounds:
+            regions.append(dict(left=region['left']+jx1, top=region['top']+jy1,
+                                width=jx2-jx1, height=jy2-jy1))
+        blocks = capture.grab_regions(regions)
+        captured = time.perf_counter()
+        pixels = blocks[0]
+        if bounds and monitor.wants_frame(captured):
+            monitor.submit(blocks[1], captured)
+    else:
+        small_region = {"left": region["left"] + gx1, "top": region["top"] + gy1,
+                        "width": gx2 - gx1, "height": gy2 - gy1}
+        grabbed = np.asarray(capture.grab(small_region))[:, :, :3]
+        captured = time.perf_counter()
+        pixels = grabbed[y1-gy1:y2-gy1, x1-gx1:x2-gx1].copy()
+        if bounds and monitor.wants_frame(captured):
+            monitor.submit(grabbed[jy1-gy1:jy2-gy1, jx1-gx1:jx2-gx1].copy(), captured)
     ratio = min(1, process_width / width)
     out_width, out_height = round(width * ratio), round(height * ratio)
     frame = np.zeros((out_height, out_width, 3), np.uint8)
@@ -131,7 +207,7 @@ def capture_top_only(capture, region, process_width, band):
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output-backend', choices=('keyboard', 'touch'), default='keyboard', help='touch 使用持续触点完成点击、滑条和 flick；send-keys 同时控制真实触摸')
-    parser.add_argument('--touch-flick-duration-ms', type=float, default=60, help='触摸 flick 滑动持续时间，默认 60ms')
+    parser.add_argument('--touch-flick-duration-ms', type=float, default=40, help='触摸 flick 滑动持续时间，默认 40ms')
     parser.add_argument('--touch-flick-distance', type=float, default=120, help='触摸 flick 向上距离，900 高基准，默认 120')
     parser.add_argument('--touch-flick-delay-ms', type=float, default=None, help='触摸 flick 独立延迟；留空跟随 touch-delay-ms')
     parser.add_argument('--adb-path', default='adb', help='ADB 可执行文件路径')
@@ -154,7 +230,7 @@ def build_parser():
     preview.add_argument("--preview", dest="no_preview", action="store_false", help="开启捕捉预览及底部测量；默认关闭")
     preview.add_argument("--no-preview", dest="no_preview", action="store_true", help="关闭预览及底部测量（默认，兼容旧命令）")
     parser.set_defaults(no_preview=True)
-    parser.add_argument("--no-hotkeys", action="store_true", help="不注册全局 F6～F11 快捷键")
+    parser.add_argument("--no-hotkeys", action="store_true", help="不注册全局 F6～F11 和 Ctrl+Shift+F12 快捷键")
     parser.add_argument("--region", choices=("top", "bottom", "full"), default="top", help="识别模式：top 顶部 / bottom 底部 / full 全图")
     parser.add_argument("--lower-band", nargs=2, type=float, default=(480, 700), metavar=("Y1", "Y2"),
                         help="bottom 模式识别范围，900 高基准；不同于 bottom-band 延迟测量区")
@@ -163,11 +239,21 @@ def build_parser():
                         help="bottom 模式独立延迟，默认 0 仅供校准，不沿用顶部 delay-ms")
     parser.add_argument("--bottom-flick-delay-ms", type=float, default=None,
                         help="bottom 模式 flick 延迟，留空沿用 bottom-delay-ms")
-    parser.add_argument("--top-band", nargs=2, type=float, default=(34, 200), metavar=("Y1", "Y2"))
+    parser.add_argument("--top-band", nargs=2, type=float, default=(80, 240), metavar=("Y1", "Y2"),
+                        help="顶部检测范围，默认 80 到 240（900 高基准）")
     parser.add_argument("--observation-y", type=float, default=160, help="顶部虚拟观察线，900 高基准")
+    parser.add_argument("--confirmation-y", type=float, default=None,
+                        help="顶部确认线，自动值 200，设为 0 使用单线。延迟仍从第一条线计算")
     parser.add_argument("--judgment-y", type=float, default=738.52, help="固定底部判定线，900 高基准")
     parser.add_argument("--send-keys", action="store_true", help="启用真实按键；默认仅输出日志")
     parser.add_argument("--key-log", action="store_true", help="打印成功发送的按下/释放日志，默认关闭")
+    parser.add_argument('--judgment-monitor', action=argparse.BooleanOptionalAction, default=False,
+                        help='独立线程监测下方判定字样，随 key 日志导出；内置 MISS/PERFECT/GREAT 模板')
+    parser.add_argument('--judgment-roi', nargs=4, type=int, default=(640, 580, 320, 110),
+                        metavar=('X', 'Y', 'W', 'H'), help='判定文字区域，1600x900 游戏画面基准')
+    parser.add_argument('--judgment-fps', type=float, default=60, help='判定线程采样上限，默认 60')
+    parser.add_argument('--judgment-threshold', type=float, default=.65, help='判定模板匹配阈值，默认 0.65')
+    parser.add_argument('--judgment-templates', default=None, help='可选判定模板目录，替代内置模板')
     parser.add_argument("--input-mode", choices=("scan", "vk"), default="vk",
                         help="键盘输入方式，默认 vk（附带有效扫描码）；scan 用于对照")
     parser.add_argument("--test-key", choices=list("asdfjklqweruio"),
@@ -193,11 +279,11 @@ def build_parser():
                         help="实验性相邻变轨双键保持，默认开启；--no-green-slides 切回同轨长押")
     parser.add_argument("--slide-overlap-ms", type=float, default=30, help="换轨新旧键重叠时间，默认 30ms")
     parser.add_argument("--green-gap-ms", type=float, default=60, help="绿色连接带消失确认时间，默认 60ms")
-    parser.add_argument("--green-tail-release-ms", type=float, default=30,
-                        help="普通长押尾额外释放缓冲，默认 30ms，范围 [0,200]；不影响 flick 尾")
+    parser.add_argument("--green-tail-release-ms", type=float, default=0,
+                        help="普通长押尾额外释放缓冲，默认 0ms，范围 [0,200]；不影响 flick 尾")
     parser.add_argument("--max-hold-ms", type=float, default=15000, help="长押强制释放保护，默认 15000ms")
     parser.add_argument("--lane-spacing", type=float, default=43,
-                        help="观察线处相邻轨道间距，1600 宽基准；默认 43，需校准")
+                        help="观察线轨距，1600 宽基准；默认 43，MuMu 顶栏窗口自动校正，手动改值后使用指定轨距")
     parser.add_argument("--bottom-band", nargs=2, type=float, default=(650, 775), metavar=("Y1", "Y2"))
     parser.add_argument("--bottom-offset", type=float, default=24,
                         help="底部检测线在实际判定线上方的距离，900 高基准；用末端速度外推剩余时间")
@@ -211,6 +297,11 @@ def build_parser():
 def parse_args(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    x, y, w, h = args.judgment_roi
+    if min(x, y) < 0 or min(w, h) < 20 or x + w > 1600 or y + h > 900:
+        parser.error('judgment-roi 需位于 1600x900 内，宽高至少 20')
+    if not 1 <= args.judgment_fps <= 120 or not 0 < args.judgment_threshold <= 1:
+        parser.error('judgment-fps 需在 1..120，judgment-threshold 需在 (0,1]')
     import math
     for value in vars(args).values():
         values = value if isinstance(value, (list, tuple)) else [value]
@@ -262,6 +353,10 @@ def parse_args(argv=None):
     if not (0 <= args.top_band[0] <= args.observation_y < args.top_band[1] <= 900
             and 0 <= args.judgment_y < 900):
         parser.error("需满足 0 <= Y1 <= observation-y < Y2 <= 900，且 judgment-y 位于 [0,900)")
+    if args.confirmation_y is None:
+        args.confirmation_y = 200 if args.observation_y == 160 and args.top_band[1] > 200 else 0
+    if args.confirmation_y and not args.observation_y < args.confirmation_y < args.top_band[1]:
+        parser.error("确认线需满足 observation-y < confirmation-y < 顶部下界，或设为 0 关闭")
     return args, parser
 
 
@@ -294,7 +389,20 @@ def runtime_settings(args):
     if args.output_backend == 'touch':
         resolved.delay_ms = args.touch_delay_ms
         resolved.flick_delay_ms = args.touch_flick_delay_ms
+    # Keep flicks and connected holds at the same depth, including short delays.
+    delay = resolved.delay_ms
+    if args.flicks and resolved.flick_delay_ms is not None:
+        delay = min(delay, resolved.flick_delay_ms)
+    if args.region != 'top' or delay < 120:
+        resolved.confirmation_y = 0
     return resolved
+
+
+def make_tracker(args, kind):
+    distance = 55 * (5 + .36 * args.observation_y) / (5 + .36 * 160) if args.region == 'bottom' else 55
+    delay = args.flick_delay_ms if kind == 'flick' and args.flick_delay_ms is not None else args.delay_ms
+    return CrossingTracker(args.lane_spacing, match_distance=distance, confirmation_y=args.confirmation_y,
+                           delay_ms=delay, predict_taps=kind in ('tap', 'flick'))
 
 
 def main(argv=None):
@@ -321,6 +429,9 @@ def run_main(argv, resources):
         if len(matches) != 1:
             parser.error(f"找到 {len(matches)} 个匹配窗口，请用 --list 查看并使用 --hwnd 精确选择")
         hwnd = matches[0][0]
+    # Geometry depends on the selected window, even when matched by HWND or
+    # a short substring rather than the full MuMu title.
+    args.title = dict(items).get(hwnd, args.title)
     if args.test_key:
         keyboard = Keyboard(args.input_mode)
         print(f"单键测试 mode={args.input_mode} key={args.test_key} hold={args.hold_ms}ms；"
@@ -344,15 +455,11 @@ def run_main(argv, resources):
         cv2.namedWindow(name, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(name, args.preview_width, round(args.preview_width * 9 / 16))
     mode = ord("1")
-    previous = time.perf_counter()
+    frame_timing = FrameTiming()
+    frame_pacer = FramePacer(args.fps)
     fps = 0.0
-    def new_tracker():
-        # Lower notes travel farther per frame in reference pixels.
-        distance = 55 * (5 + .36 * args.observation_y) / (5 + .36 * 160) if args.region == "bottom" else 55
-        return CrossingTracker(args.lane_spacing, match_distance=distance)
-
-    tracker = new_tracker()
-    flick_tracker = new_tracker()
+    tracker = make_tracker(args, 'tap')
+    flick_tracker = make_tracker(args, 'flick')
     bottom_spacing = (args.key_x[-1] - args.key_x[0]) / 6 * (5 + .36 * bottom_y) / (5 + .36 * args.judgment_y)
     bottom_tracker = CrossingTracker(bottom_spacing, match_distance=180)
     estimator = DelayEstimator(args.delay_ms, args.measure_tolerance_ms)
@@ -375,9 +482,31 @@ def run_main(argv, resources):
                              jitter_seed=args.jitter_seed, jitter_mean_ms=args.jitter_mean_ms,
                              jitter_sigma_ms=args.jitter_sigma_ms, output_backend=output_backend, **scheduler_options)
     resources.callback(scheduler.close)
+    jitter_info = (f'on(mu={args.jitter_mean_ms:+g},sigma={args.jitter_sigma_ms:g}'
+                   f'{"" if args.jitter_seed is None else f",seed={args.jitter_seed}"})'
+                   if args.timing_jitter else 'off')
+    scheduler.log(f'[session] wall_start={scheduler.log.wall_origin} clock=perf_counter '
+                  f'backend={args.output_backend} delay_ms={args.delay_ms:g} '
+                  f'key_log={args.key_log} judgment_monitor={args.judgment_monitor} '
+                  f'jitter={jitter_info}')
+    judgment_monitor = None
+    region_capture = None
+    judgment_focus = None
+    if args.judgment_monitor:
+        judgment_focus = (scheduler.keyboard or Keyboard(args.input_mode)).focused
+        if args.no_preview and args.region in ('top', 'bottom'):
+            from .region_capture import RegionCapture
+            region_capture = resources.enter_context(RegionCapture())
+        from .judgment_monitor import JudgmentDetector, JudgmentMonitor, TEMPLATE_DIR
+        detector = JudgmentDetector(args.judgment_templates or TEMPLATE_DIR, args.judgment_threshold)
+        judgment_monitor = JudgmentMonitor(scheduler.log, detector, args.judgment_roi, args.judgment_fps)
+        resources.callback(judgment_monitor.close)
+        scheduler.log(f'[judgment-monitor] started labels={",".join(sorted({label for label, _ in detector.templates}))} '
+                      f'roi={args.judgment_roi} fps={args.judgment_fps:g} '
+                      f'mode=visual-episodes timestamps=first-observed-not-game-judgment')
     if scheduler.jitter:
         print(f"正态偏移 μ={args.jitter_mean_ms:+g}ms σ={args.jitter_sigma_ms:g}ms；"
-              f"普通点击/独立 flick 理论 Perfect={scheduler.jitter.perfect_probability():.2%}（假设基础误差为零）")
+              f"普通点击/长押头理论 Perfect={scheduler.jitter.perfect_probability():.2%}（假设基础误差为零；flick 不偏移）")
     def new_green_controller():
         if args.green_slides:
             if args.output_backend == 'touch':
@@ -393,19 +522,44 @@ def run_main(argv, resources):
             controller = GreenHoldController(args.lane_spacing, args.green_gap_ms,
                                    tail_release_ms=args.green_tail_release_ms,
                                    flick_guard_ms=args.flick_tail_guard_ms)
-        controller.tracker = new_tracker()
+        controller.tracker = make_tracker(args, 'green')
         return controller
 
+    continuous_touch = args.output_backend == 'touch' and args.green_slides
     green_controller = new_green_controller()
     paused = False
     delay_ms = args.delay_ms
+
+    def reset_tracking():
+        nonlocal green_controller, tracker, flick_tracker, bottom_tracker, estimator
+        scheduler.cancel()
+        green_controller = new_green_controller()
+        tracker = make_tracker(args, 'tap')
+        flick_tracker = make_tracker(args, 'flick')
+        bottom_tracker = CrossingTracker(bottom_spacing, match_distance=180)
+        estimator = DelayEstimator(delay_ms, args.measure_tolerance_ms)
+
     flick_offset_ms = 0 if args.flick_delay_ms is None else args.flick_delay_ms - args.delay_ms
+
+    def change_delay(updated):
+        nonlocal delay_ms, estimator
+        scheduler.adjust_delay(updated - delay_ms)
+        delay_ms = updated
+        args.delay_ms = delay_ms
+        args.flick_delay_ms = delay_ms + flick_offset_ms
+        tracker.set_delay(delay_ms)
+        green_controller.tracker.set_delay(delay_ms)
+        flick_tracker.set_delay(args.flick_delay_ms)
+        estimator = DelayEstimator(delay_ms, args.measure_tolerance_ms)
+
     last_report = time.perf_counter()
     hotkeys = None
     print("无预览模式：Ctrl+C 退出。" if args.no_preview else
           "预览已启动：1 特征图 / 2 标注图 / 3 过滤画面 / 4 原图；Q 或 Esc 退出。")
     print("这是屏幕区域捕捉：目标需保持可见且未被遮挡；最小化时暂停。")
-    print(f"识别模式 {args.region}；观察线 {args.observation_y:g}；轨道间距 {args.lane_spacing:.2f}px")
+    print(f"识别模式 {args.region}，观察线 {args.observation_y:g}，确认线 {args.confirmation_y:g} "
+          f"(0 表示单线)，配置轨距 {args.lane_spacing:.2f}px")
+    last_shape = None
     if args.region == "bottom":
         print("底部模式使用独立 bottom-delay-ms；默认 0 未校准，请实验调整。")
     print(f"普通音符输出：{'真实按键（仅目标窗口聚焦时）' if args.send_keys else 'dry-run 日志'}；延迟 {delay_ms}ms")
@@ -423,39 +577,35 @@ def run_main(argv, resources):
     try:
         if not args.no_hotkeys:
             hotkeys = GlobalHotkeys(user)
-            print("全局快捷键：F6/F7 -/+50ms；F8/F9 -/+10ms；F10 暂停/恢复；F11 退出。", flush=True)
+            print("全局快捷键：F6/F7 -/+50ms；F8/F9 -/+10ms；F10 暂停/恢复；F11 退出；Ctrl+Shift+F12 导出 key 日志。", flush=True)
         with mss.mss() as capture:
             while True:
-                start = time.perf_counter()
+                pacing_now = time.perf_counter()
+                if frame_pacer.deadline is None:
+                    frame_pacer.deadline = pacing_now
+                start = pacing_now
                 exit_requested = False
                 for action in hotkeys.poll() if hotkeys else ():
                     if action == "exit":
                         exit_requested = True
+                    elif action == "export-keys":
+                        scheduler.log.export_keys()
                     elif action == "pause":
                         paused = not paused
-                        scheduler.cancel()
-                        green_controller = new_green_controller()
-                        tracker = new_tracker()
-                        flick_tracker = new_tracker()
-                        bottom_tracker = CrossingTracker(bottom_spacing, match_distance=180)
-                        estimator = DelayEstimator(delay_ms, args.measure_tolerance_ms)
-                        print(f"[control] {'PAUSED' if paused else 'RESUMED'} delay={delay_ms:.0f}ms", flush=True)
+                        reset_tracking()
+                        scheduler.log(f"[control] {'PAUSED' if paused else 'RESUMED'} delay={delay_ms:.0f}ms")
                     else:
                         updated = max(0, -flick_offset_ms if args.flicks else 0, delay_ms + action)
-                        scheduler.adjust_delay(updated - delay_ms)
-                        delay_ms = updated
-                        estimator = DelayEstimator(delay_ms, args.measure_tolerance_ms)
-                        print(f"[delay] {delay_ms:.0f}ms (pending taps updated)", flush=True)
+                        change_delay(updated)
+                        scheduler.log(f"[delay] {delay_ms:.0f}ms (pending taps updated)")
                 if exit_requested:
                     break
                 region = capture_region(user, hwnd, args.crop)
+                if judgment_monitor:
+                    monitor_active = not paused and judgment_focus(hwnd)
+                    judgment_monitor.set_region(region if monitor_active else None)
                 if region is None:
-                    scheduler.cancel()
-                    green_controller = new_green_controller()
-                    tracker = new_tracker()
-                    flick_tracker = new_tracker()
-                    bottom_tracker = CrossingTracker(bottom_spacing, match_distance=180)
-                    estimator = DelayEstimator(delay_ms, args.measure_tolerance_ms)
+                    reset_tracking()
                     if args.no_preview:
                         time.sleep(min(0.05, 1 / args.fps))
                         continue
@@ -464,50 +614,76 @@ def run_main(argv, resources):
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 200, 255), 2)
                 else:
                     if args.no_preview and args.region in ("top", "bottom"):
-                        processing, captured = capture_top_only(capture, region, args.process_width, args.top_band)
+                        cap_band = frame_geometry(args, region['width'], region['height']).top_band
+                        processing, captured = capture_top_only(region_capture or capture, region, args.process_width, cap_band, judgment_monitor)
                     else:
                         original = np.asarray(capture.grab(region))[:, :, :3].copy()
                         captured = time.perf_counter()
+                        if judgment_monitor and judgment_monitor.wants_frame(captured):
+                            x1, y1, x2, y2 = judgment_monitor.bounds(region['width'], region['height'])
+                            judgment_monitor.submit(original[y1:y2, x1:x2].copy(), captured)
                         processing = original
                         if original.shape[1] > args.process_width:
                             ratio = args.process_width / original.shape[1]
                             processing = cv2.resize(original, None, fx=ratio, fy=ratio,
                                                     interpolation=cv2.INTER_AREA)
+                    if last_shape != processing.shape:
+                        if last_shape is not None:
+                            reset_tracking()
+                        height, width = processing.shape[:2]
+                        geom = frame_geometry(args, width, height)
+                        pitch, origin = geom.pitch, geom.origin
+                        scheduler.log(f"[geometry] frame={width}x{height} pitch={pitch:.2f}px "
+                                      f"obs_y={geom.observation_y:.2f} conf_y={geom.confirmation_y:.2f} "
+                                      f"vanishing_y={origin:.2f}")
+                        last_shape = processing.shape
+                    for target in (tracker, flick_tracker, green_controller.tracker):
+                        target.spacing, target.vanishing_y = pitch, origin
+                        target.spawn_y = geom.spawn_y
+                        target.confirmation_y = geom.confirmation_y
                     if args.region in ("top", "bottom"):
-                        result, artifacts = analyze_top_frame(processing, *args.top_band,
-                                                              args.observation_y, args.judgment_y,
+                        result, artifacts = analyze_top_frame(processing, *geom.top_band,
+                                                              geom.observation_y, geom.judgment_y,
                                                               render=not args.no_preview, green_holds=args.green_holds,
-                                                              lane_spacing=args.lane_spacing, flicks=args.flicks)
+                                                              lane_spacing=pitch, flicks=args.flicks,
+                                                              vanishing_y=origin, confirmation_y=geom.confirmation_y)
                     else:
                         result, artifacts = analyze_frame(processing, features_only=mode in (ord("1"), ord("4")),
                                                           render=not args.no_preview)
                         if args.green_holds:
-                            support, _ = analyze_top_frame(processing, *args.top_band,
-                                                          args.observation_y, args.judgment_y,
+                            support, _ = analyze_top_frame(processing, *geom.top_band,
+                                                          geom.observation_y, geom.judgment_y,
                                                           render=False, green_holds=True,
-                                                          lane_spacing=args.lane_spacing)
+                                                          lane_spacing=pitch, vanishing_y=origin)
                             result.update({key: support[key] for key in ("green_positions", "green_ribbon")})
-                    bottom_notes = [] if args.no_preview else detect_bottom_blue(processing, *args.bottom_band)
+                    bottom_band_win = (geom.map_y(args.bottom_band[0]), min(900.0, geom.map_y(args.bottom_band[1])))
+                    bottom_notes = [] if args.no_preview else detect_bottom_blue(processing, *bottom_band_win)
                     active = not paused and (not args.send_keys or scheduler.keyboard.focused(hwnd))
                     if active:
-                        observation = args.observation_y * processing.shape[0] / 900
+                        observation = geom.observation_y * processing.shape[0] / 900
                         yellow_holds = [n for n in result["yellow_notes"] if n["hold_connected"]]
                         yellow_taps = [n for n in result["yellow_notes"] if not n["hold_connected"]]
                         flick_events = []
+                        tails = []
                         if args.flicks:
                             flick_events = flick_tracker.update(result["flick_notes"], processing.shape[1],
                                                                 processing.shape[0], observation, captured)
-                            if args.green_holds:
+                            if args.green_holds and not continuous_touch:
                                 flick_events, tails = green_controller.flick_tails(flick_tracker, flick_events, captured)
-                                for note_id, lane, crossed, keys in tails:
-                                    scheduler.schedule_flick_tail(note_id, lane,
-                                        crossed + (delay_ms + flick_offset_ms) / 1000, keys,
-                                        release_ms=args.flick_tail_release_ms, offset_bounds=(20, 50))
                         if args.green_holds:
                             slide_options = {"positions": result["green_positions"]} if args.green_slides else {}
-                            transitions = green_controller.update(result["green_nodes"] + yellow_holds, result["green_ribbon"],
-                                                                  processing.shape[1], processing.shape[0], observation, captured,
-                                                                  **slide_options)
+                            green_args = (result["green_nodes"] + yellow_holds, result["green_ribbon"],
+                                          processing.shape[1], processing.shape[0], observation, captured)
+                            if continuous_touch:
+                                transitions, flick_events, tails = green_controller.update_frame(
+                                    *green_args, **slide_options,
+                                    flick_tracker=flick_tracker if args.flicks else None, flick_events=flick_events)
+                            else:
+                                transitions = green_controller.update(*green_args, **slide_options)
+                            for note_id, lane, crossed, keys in tails:
+                                scheduler.schedule_flick_tail(note_id, lane,
+                                    crossed + (delay_ms + flick_offset_ms) / 1000, keys,
+                                    release_ms=args.flick_tail_release_ms, offset_bounds=(20, 50))
                             for index, (action, token, lane, crossed) in enumerate(transitions):
                                 final = not any(a == 'hold-up' and t.split(':')[0] == token.split(':')[0]
                                                 for a, t, _, _ in transitions[index + 1:])
@@ -516,6 +692,8 @@ def run_main(argv, resources):
                                                         final=final, offset_bounds=bounds)
                         events = tracker.update(result["blue_notes"] + yellow_taps, processing.shape[1],
                                                 processing.shape[0], observation, captured)
+                        if tracker.confirmation_y and delay_ms >= 200:
+                            scheduler.watch_taps(tracker, captured, delay_ms)
                         for note_id, lane, crossing in events:
                             spare = green_controller.detach_spare_key(lane) if args.green_slides else None
                             scheduler.schedule(note_id, lane, crossing + delay_ms / 1000, release_token=spare)
@@ -529,33 +707,32 @@ def run_main(argv, resources):
                                     scheduler.log(f"[flick-cross] note=F{note_id} key={'qweruio'[lane]} "
                                           f"delay={delay_ms + flick_offset_ms:.0f}ms", flush=True)
                         bottom_events = bottom_tracker.update(bottom_notes, processing.shape[1], processing.shape[0],
-                                                              bottom_y * processing.shape[0] / 900, captured,
-                                                              arrival_y=args.judgment_y * processing.shape[0] / 900)
+                                                              geom.map_y(bottom_y) * processing.shape[0] / 900, captured,
+                                                              arrival_y=geom.judgment_y * processing.shape[0] / 900)
                         for lane, measured in estimator.add_bottom(bottom_events):
                             scheduler.log(f"[travel-estimate] key={'asdfjkl'[lane]} {measured:.1f}ms; {estimator.summary()}")
                         estimator.expire(captured)
                     else:
-                        scheduler.cancel()
-                        green_controller = new_green_controller()
-                        tracker = new_tracker()
-                        flick_tracker = new_tracker()
-                        bottom_tracker = CrossingTracker(bottom_spacing, match_distance=180)
-                        estimator = DelayEstimator(delay_ms, args.measure_tolerance_ms)
+                        reset_tracking()
+                    if judgment_monitor:
+                        judgment_monitor.dispatch()
                     if scheduler.error:
                         raise RuntimeError(scheduler.error)
                     now = time.perf_counter()
-                    fps = 0.9 * fps + 0.1 / max(now - previous, 1e-6)
-                    previous = now
+                    frame_timing.add(captured, start, now)
                     if args.no_preview:
                         if now - last_report >= 2:
+                            fps, frame_p95 = frame_timing.summary()
                             scheduler.log(f"[status] {fps:.1f} FPS cap:{(captured-start)*1000:.1f}ms "
-                                  f"cv:{(now-captured)*1000:.1f}ms delay:{delay_ms:.0f}ms "
+                                  f"cv:{(now-captured)*1000:.1f}ms frame_p95:{frame_p95:.1f}ms delay:{delay_ms:.0f}ms "
+                                  f"{frame_timing.stage_summary()} "
                                   f"{'ACTIVE' if active else 'PAUSED (focus MuMu)'} {scheduler.timing_summary()}")
                             last_report = now
-                        remaining = 1 / args.fps - (time.perf_counter() - start)
+                        remaining = frame_pacer.remaining(time.perf_counter())
                         if remaining > 0:
                             time.sleep(remaining)
                         continue
+                    fps, frame_p95 = frame_timing.summary()
                     key = {ord("1"): "08_features.png", ord("2"): "04_overlay.png",
                            ord("3"): "06_relevant_only.png"}.get(mode)
                     frame = artifacts[key] if key else original
@@ -574,14 +751,20 @@ def run_main(argv, resources):
                         x, y = round(note['x'] * fsx), round(note['y'] * fsy)
                         w, h = round(note['width'] * fsx), round(note['height'] * fsy)
                         cv2.rectangle(frame, (x, y), (x + w, y + h), (255, 210, 0), 1)
-                    by = round(bottom_y * frame.shape[0] / 900)
+                    by = round(geom.map_y(bottom_y) * frame.shape[0] / 900)
                     cv2.line(frame, (0, by), (frame.shape[1] - 1, by), (120, 180, 120), 1)
-                    draw_bottom_keys(frame, args.judgment_y, args.key_x)
-                    # Seven calibration ticks on the fixed observation line.
+                    draw_bottom_keys(frame, geom.judgment_y, args.key_x)
+                    # Show both calibrated depths, even in the raw preview.
                     canvas_sx, canvas_sy = frame.shape[1] / 1600, frame.shape[0] / 900
+                    if geom.confirmation_y:
+                        cy = round(geom.confirmation_y * canvas_sy)
+                        cp = LaneGeometry(geom.observation_y, pitch, origin).pitch(geom.confirmation_y)
+                        for lane in range(7):
+                            cx = round((800 + (lane - 3) * cp) * canvas_sx)
+                            cv2.line(frame, (cx, cy - 5), (cx, cy + 5), (255, 170, 80), 1)
                     for lane, letter in enumerate("asdfjkl"):
-                        x = round((800 + (lane - 3) * args.lane_spacing) * canvas_sx)
-                        y = round(args.observation_y * canvas_sy)
+                        x = round((800 + (lane - 3) * pitch) * canvas_sx)
+                        y = round(geom.observation_y * canvas_sy)
                         cv2.line(frame, (x, y - 5), (x, y + 5), (255, 255, 255), 1)
                         cv2.putText(frame, letter, (x - 4, y + 18), cv2.FONT_HERSHEY_SIMPLEX,
                                     0.4, (255, 255, 255), 1)
@@ -589,7 +772,7 @@ def run_main(argv, resources):
                 if scale < 1:
                     frame = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
                 cv2.imshow(name, frame)
-                delay = max(1, round((1 / args.fps - (time.perf_counter() - start)) * 1000))
+                delay = max(1, round(frame_pacer.remaining(time.perf_counter()) * 1000))
                 key = cv2.waitKey(delay) & 0xFF
                 if key in (27, ord("q"), ord("Q")) or cv2.getWindowProperty(name, cv2.WND_PROP_VISIBLE) < 1:
                     break
@@ -598,18 +781,12 @@ def run_main(argv, resources):
                 if key in (ord("["), ord("]"), ord(" ")):
                     if key == ord(" "):
                         paused = not paused
-                        scheduler.cancel()
-                        green_controller = new_green_controller()
-                        tracker = new_tracker()
-                        flick_tracker = new_tracker()
-                        bottom_tracker = CrossingTracker(bottom_spacing, match_distance=180)
+                        reset_tracking()
                     else:
                         updated = max(0, -flick_offset_ms if args.flicks else 0,
                                       delay_ms + (10 if key == ord("]") else -10))
-                        scheduler.adjust_delay(updated - delay_ms)
-                        delay_ms = updated
-                    estimator = DelayEstimator(delay_ms, args.measure_tolerance_ms)
-                    print(f"delay={delay_ms:.0f}ms paused={paused}", flush=True)
+                        change_delay(updated)
+                    scheduler.log(f"[control] delay={delay_ms:.0f}ms paused={paused}")
     finally:
         if hotkeys:
             hotkeys.close()

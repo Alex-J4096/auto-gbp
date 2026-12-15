@@ -16,6 +16,7 @@ test_*.py
 
 # Generated analysis output and local debugging files
 /output/
+/debug/
 *.log
 *.tmp
 /cmd.txt
