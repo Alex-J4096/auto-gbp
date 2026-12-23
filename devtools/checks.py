@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 
 from auto_gbp.geometry import frame_geometry
+from auto_gbp.mumu_capture import MuMuCapture
 from auto_gbp.tap_output import CrossingTracker, lane_projection
 from .common import RecordingWriter, dump, frames, load, settings_from
 from .evaluate import evaluate, match_events, main as evaluate_main
@@ -40,6 +41,70 @@ def result(nodes=(), ribbon=(), positions=()):
 
 def node(y, role):
     return dict(center_x=800., center_y=y, green_role=role)
+
+
+class MuMuChecks(unittest.TestCase):
+    def setUp(self):
+        import ctypes
+        self.raw = np.arange(6 * 4 * 4, dtype=np.uint8).reshape(4, 6, 4)
+        def transfer(handle, display, length, width, height, data):
+            self.assertEqual((handle, display), (7, 2))
+            width._obj.value, height._obj.value = 6, 4
+            if length:
+                self.assertEqual(length, self.raw.nbytes)
+                ctypes.memmove(data, self.raw.ctypes.data, length)
+            return 0
+        self.dll = self.enterContext(patch('auto_gbp.mumu_capture.load_sdk')).return_value
+        self.dll.nemu_connect.return_value = 7
+        self.dll.nemu_capture_display.side_effect = transfer
+
+    def test_one_transfer_for_disjoint_regions_and_bgr_orientation(self):
+        with MuMuCapture('.', 1, 2) as sdk:
+            first, second = sdk.grab_regions([dict(left=1, top=0, width=2, height=2),
+                                              dict(left=0, top=3, width=4, height=1)])
+            self.assertEqual(self.dll.nemu_capture_display.call_count, 2)  # size + one read
+            np.testing.assert_array_equal(first, self.raw[::-1][:2, 1:3, 2::-1])
+            np.testing.assert_array_equal(second, self.raw[:1, :4, 2::-1])
+            np.testing.assert_array_equal(sdk.grab(sdk.region), self.raw[::-1, :, 2::-1])
+        self.dll.nemu_disconnect.assert_called_once_with(7)
+
+    def test_stale_and_recovery(self):
+        with MuMuCapture('.', 1, 2) as sdk, patch('auto_gbp.mumu_capture.time.perf_counter') as now:
+            now.return_value = 1.
+            sdk.grab(sdk.region)
+            self.assertFalse(sdk.fresh())
+            self.raw[0, 0, 0] += 1
+            sdk.grab(sdk.region)
+            self.assertTrue(sdk.fresh())
+            now.return_value = 1.4
+            sdk.grab(sdk.region)
+            self.assertFalse(sdk.fresh())
+            self.raw[0, 0, 0] += 1
+            sdk.grab(sdk.region)
+            self.assertTrue(sdk.fresh())
+            self.dll.nemu_capture_display.side_effect = None
+            self.dll.nemu_capture_display.return_value = -1
+            with self.assertRaises(RuntimeError):
+                sdk.grab(sdk.region)
+            self.assertFalse(sdk.fresh())
+
+    def test_disconnect_on_failed_size_query(self):
+        self.dll.nemu_capture_display.side_effect = None
+        self.dll.nemu_capture_display.return_value = 1
+        with self.assertRaises(RuntimeError):
+            MuMuCapture('.', 1, 2)
+        self.dll.nemu_disconnect.assert_called_once_with(7)
+
+    def test_sdk_geometry_and_validation(self):
+        from auto_gbp.launcher import defaults, validate
+        values = defaults()
+        self.assertEqual(values['capture_backend'], 'screen')
+        values.update(capture_backend='mumu', output_backend='touch', send_keys=True)
+        args = DecisionReplay(settings_from(values=values)).args
+        self.assertEqual(frame_geometry(args, 1200, 701).extra_ref, 0)
+        for field, invalid in [('mumu_instance', -1), ('mumu_display', 1)]:
+            with self.assertRaises(ValueError):
+                validate({**values, field: invalid})
 
 
 class LaneChecks(unittest.TestCase):

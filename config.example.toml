@@ -1,6 +1,10 @@
 # Copy to config.toml, or start `uv run python -m auto_gbp` and save your settings.
 # Omitted settings use CLI defaults. Real input is disabled for safety.
 [settings]
+capture_backend = "screen" # screen = desktop, mumu = background SDK capture
+mumu_instance = 0
+mumu_display = 0
+# mumu_path = 'C:\Program Files\Netease\MuMu'  # Default: registry lookup
 title = "MuMu"
 output_backend = "keyboard"
 send_keys = false

@@ -10,8 +10,9 @@ from .launcher import edit_value, fields, save_config, validate
 
 
 GROUPS = [
-    ('常用', 'general', ['title', 'hwnd', 'output_backend', 'send_keys', 'key_log',
-                       'no_preview', 'region', 'touch_delay_ms', 'delay_ms']),
+    ('常用', 'general', ['capture_backend', 'output_backend', 'send_keys', 'no_preview',
+                       'title', 'hwnd', 'mumu_instance', 'mumu_path', 'mumu_display',
+                       'key_log', 'region', 'touch_delay_ms', 'delay_ms']),
     ('触摸输入', 'touch', ['adb_path', 'adb_serial', 'touch_server', 'touch_size',
                          'touch_flick_delay_ms', 'touch_flick_duration_ms', 'touch_flick_distance']),
     ('识别与性能', 'upper', ['top_band', 'observation_y', 'confirmation_y', 'lane_spacing',
@@ -28,6 +29,10 @@ GROUPS = [
 ]
 
 LABELS = {
+    'capture_backend': '截图方式',
+    'mumu_path': 'MuMu 安装目录（可选）',
+    'mumu_instance': 'MuMu 实例编号',
+    'mumu_display': 'MuMu 显示器编号',
     'title': '窗口标题',
     'hwnd': '窗口句柄（可选）',
     'output_backend': '输入后端',
@@ -113,10 +118,20 @@ class ConfirmInput(ModalScreen[bool]):
     #confirm-box Button { margin-left: 1; }
     '''
 
+    def __init__(self, settings):
+        super().__init__()
+        self.settings = settings
+
     def compose(self) -> ComposeResult:
         with Vertical(id='confirm-box'):
             yield Label('确认发送真实输入', markup=False)
-            yield Static('请确认窗口与输入后端。触摸模式需确认 ADB 实例和 Android 分辨率，Flick 及滑条开关也适用于触摸。', markup=False)
+            values = self.settings
+            if values['capture_backend'] == 'mumu' and values['output_backend'] == 'touch':
+                stop = 'Ctrl+C 退出' if values['no_hotkeys'] else 'F10 暂停，F11 退出'
+                yield Static(f"后台触摸会在切换窗口或最小化后继续。请确认 MuMu 实例 {values['mumu_instance']} "
+                             f"对应 ADB {values['adb_serial']}，分辨率为 {values['touch_size']}。{stop}。", markup=False)
+            else:
+                yield Static('请确认目标窗口与输入后端。触摸模式需确认 ADB 实例和 Android 分辨率。', markup=False)
             with Horizontal():
                 yield Button('返回设置', id='back')
                 yield Button('确认启动', id='confirm', variant='warning')
@@ -177,7 +192,8 @@ class SettingsApp(App[list[str] | None]):
                                                            argparse.BooleanOptionalAction)):
                                         yield Switch(not value if key in INVERT else value, id=widget_id)
                                     elif action.choices:
-                                        yield Select([(str(item), item) for item in action.choices],
+                                        names = {'screen': '传统捕获（桌面区域）', 'mumu': 'MuMu SDK（后台截图）'} if key == 'capture_backend' else {}
+                                        yield Select([(names.get(item, str(item)), item) for item in action.choices],
                                                      value=value, allow_blank=False, id=widget_id)
                                     else:
                                         text = '' if value is None else (' '.join(map(str, value)) if isinstance(value, (list, tuple)) else str(value))
@@ -197,11 +213,11 @@ class SettingsApp(App[list[str] | None]):
         self.sync_active_fields()
 
     def on_select_changed(self, event: Select.Changed):
-        if event.select.id in ('setting-output_backend', 'setting-region'):
+        if event.select.id in ('setting-output_backend', 'setting-region', 'setting-capture_backend'):
             self.sync_active_fields()
 
     def on_switch_changed(self, event: Switch.Changed):
-        if event.switch.id in ('setting-no_preview', 'setting-timing_jitter', 'setting-judgment_monitor'):
+        if event.switch.id in ('setting-no_preview', 'setting-timing_jitter', 'setting-judgment_monitor', 'setting-send_keys'):
             self.sync_active_fields()
 
     def sync_active_fields(self):
@@ -212,6 +228,12 @@ class SettingsApp(App[list[str] | None]):
         jitter_on = self.query_one('#setting-timing_jitter', Switch).value
         judgment_on = self.query_one('#setting-judgment_monitor', Switch).value
         inactive = set()
+        if self.query_one('#setting-capture_backend', Select).value == 'mumu':
+            inactive.add('crop')
+            if backend == 'touch' or not self.query_one('#setting-send_keys', Switch).value:
+                inactive |= {'title', 'hwnd'}
+        else:
+            inactive |= {'mumu_path', 'mumu_instance', 'mumu_display'}
         inactive |= KEYBOARD_ONLY if backend == 'touch' else TOUCH_ONLY
         if not preview_on:
             inactive |= PREVIEW_ONLY
@@ -268,7 +290,7 @@ class SettingsApp(App[list[str] | None]):
                 self.query_one('#status', Static).update(f'保存 / 启动失败：{exc}')
 
         if values['send_keys']:
-            self.push_screen(ConfirmInput(), finish)
+            self.push_screen(ConfirmInput(values), finish)
         else:
             finish(True)
 

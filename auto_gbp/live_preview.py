@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from collections import deque
 import ctypes
 from ctypes import wintypes
@@ -216,6 +216,11 @@ def build_parser():
     parser.add_argument('--touch-size', nargs=2, type=int, default=(1920, 1080), help='当前横屏 Android 分辨率，非窗口尺寸')
     parser.add_argument('--touch-delay-ms', type=float, default=0, help='触摸后端独立延迟（覆盖 top/bottom 延迟），默认 0 待校准')
     parser.add_argument("--list", action="store_true", help="列出可见窗口及 HWND")
+    parser.add_argument('--capture-backend', choices=('screen', 'mumu'), default='screen',
+                        help='传统捕获要求窗口可见。MuMu SDK 直接读取安卓画面，触摸模式允许后台输入。')
+    parser.add_argument('--mumu-path', help='MuMu 安装根目录，留空从 Windows 注册表自动查找')
+    parser.add_argument('--mumu-instance', type=int, default=0, help='MuMu 多开器实例编号，主实例通常为 0，和 ADB 端口不同')
+    parser.add_argument('--mumu-display', type=int, default=0, help='安卓显示器编号，默认 0。scrcpy 触摸只支持主屏。')
     select = parser.add_mutually_exclusive_group()
     select.add_argument("--title", default="MuMu", help="目标窗口标题子串，默认 MuMu（大小写不敏感）")
     select.add_argument("--hwnd", type=lambda value: int(value, 0), help="窗口句柄，支持十六进制")
@@ -297,6 +302,10 @@ def build_parser():
 def parse_args(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    if not all(0 <= value <= 2147483647 for value in (args.mumu_instance, args.mumu_display)):
+        parser.error('MuMu 实例和显示器编号须为非负 32 位整数')
+    if args.capture_backend == 'mumu' and args.send_keys and args.output_backend == 'touch' and args.mumu_display:
+        parser.error('当前触摸通道只能控制主屏，请使用 --mumu-display 0 或关闭真实输入')
     x, y, w, h = args.judgment_roi
     if min(x, y) < 0 or min(w, h) < 20 or x + w > 1600 or y + h > 900:
         parser.error('judgment-roi 需位于 1600x900 内，宽高至少 20')
@@ -416,13 +425,15 @@ def run_main(argv, resources):
     bottom_y = args.judgment_y - args.bottom_offset
     cv2.setNumThreads(args.cv_threads)
     user = windows_api()
-    items = list_windows(user)
+    sdk_mode = args.capture_backend == 'mumu'
+    needs_window = not sdk_mode or (args.send_keys and args.output_backend == 'keyboard')
+    items = list_windows(user) if args.list or needs_window else []
     if args.list:
         for hwnd, title in items:
             print(f"0x{hwnd:X}  {title}")
         return
     hwnd = args.hwnd
-    if hwnd is None:
+    if needs_window and hwnd is None:
         if not args.title:
             parser.error("请使用 --title 或 --hwnd 指定窗口；--list 可查看窗口列表")
         matches = [(handle, title) for handle, title in items if args.title.casefold() in title.casefold()]
@@ -450,6 +461,15 @@ def run_main(argv, resources):
                 keyboard.send(args.test_key, up=True)
                 print(f"[test-up] key={args.test_key} mode={args.input_mode}", flush=True)
         return
+    sdk = None
+    if sdk_mode:
+        from .mumu_capture import MuMuCapture
+        sdk = resources.enter_context(MuMuCapture(args.mumu_path, args.mumu_instance, args.mumu_display))
+        print(f'MuMu SDK 实例 {args.mumu_instance}，显示器 {args.mumu_display}，{sdk.width}×{sdk.height}')
+        if args.send_keys and args.output_backend == 'touch':
+            if (sdk.width, sdk.height) != tuple(args.touch_size):
+                raise RuntimeError('MuMu 截图尺寸与 touch-size 不一致，请检查实例及横屏分辨率')
+            print(f'后台触摸已启用，ADB 目标 {args.adb_serial}，切换窗口不会暂停。')
     name = "Rhythm vision | 1-4 view | [ ] delay | SPACE pause | Q exit"
     if not args.no_preview:
         cv2.namedWindow(name, cv2.WINDOW_NORMAL)
@@ -468,7 +488,7 @@ def run_main(argv, resources):
         print('触摸模式：滑条保持同一触点；flick 直接滑动。延迟独立，需重新校准。')
         if args.send_keys:
             from .touch_output import open_touch_output
-            focus = Keyboard(args.input_mode).focused
+            focus = sdk.fresh if sdk else Keyboard(args.input_mode).focused
             output_backend = resources.enter_context(open_touch_output(args, focus))
     scheduler_class, scheduler_options = TapScheduler, {}
     if args.output_backend == 'touch':
@@ -486,15 +506,16 @@ def run_main(argv, resources):
                    f'{"" if args.jitter_seed is None else f",seed={args.jitter_seed}"})'
                    if args.timing_jitter else 'off')
     scheduler.log(f'[session] wall_start={scheduler.log.wall_origin} clock=perf_counter '
-                  f'backend={args.output_backend} delay_ms={args.delay_ms:g} '
+                  f'backend={args.output_backend} capture={args.capture_backend} delay_ms={args.delay_ms:g} '
                   f'key_log={args.key_log} judgment_monitor={args.judgment_monitor} '
                   f'jitter={jitter_info}')
     judgment_monitor = None
     region_capture = None
     judgment_focus = None
     if args.judgment_monitor:
-        judgment_focus = (scheduler.keyboard or Keyboard(args.input_mode)).focused
-        if args.no_preview and args.region in ('top', 'bottom'):
+        if not sdk:
+            judgment_focus = (scheduler.keyboard or Keyboard(args.input_mode)).focused
+        if not sdk and args.no_preview and args.region in ('top', 'bottom'):
             from .region_capture import RegionCapture
             region_capture = resources.enter_context(RegionCapture())
         from .judgment_monitor import JudgmentDetector, JudgmentMonitor, TEMPLATE_DIR
@@ -556,13 +577,17 @@ def run_main(argv, resources):
     hotkeys = None
     print("无预览模式：Ctrl+C 退出。" if args.no_preview else
           "预览已启动：1 特征图 / 2 标注图 / 3 过滤画面 / 4 原图；Q 或 Esc 退出。")
-    print("这是屏幕区域捕捉：目标需保持可见且未被遮挡；最小化时暂停。")
+    if sdk:
+        print("SDK 直接读取安卓画面，可遮挡窗口。模拟器需持续渲染，画面停滞时暂停输出。")
+    else:
+        print("这是屏幕区域捕捉：目标需保持可见且未被遮挡；最小化时暂停。")
     print(f"识别模式 {args.region}，观察线 {args.observation_y:g}，确认线 {args.confirmation_y:g} "
           f"(0 表示单线)，配置轨距 {args.lane_spacing:.2f}px")
     last_shape = None
     if args.region == "bottom":
         print("底部模式使用独立 bottom-delay-ms；默认 0 未校准，请实验调整。")
-    print(f"普通音符输出：{'真实按键（仅目标窗口聚焦时）' if args.send_keys else 'dry-run 日志'}；延迟 {delay_ms}ms")
+    output = '后台触摸' if sdk and args.output_backend == 'touch' else '真实输入（仅目标窗口聚焦时）'
+    print(f"普通音符输出：{output if args.send_keys else 'dry-run 日志'}；延迟 {delay_ms}ms")
     if args.flicks and args.output_backend == 'keyboard':
         print(f"flick 输出：qweruio；延迟 {delay_ms + flick_offset_ms}ms；"
               f"宏按键持续 {args.flick_hold_ms}ms；热键同步调整 tap/flick 延迟")
@@ -578,7 +603,7 @@ def run_main(argv, resources):
         if not args.no_hotkeys:
             hotkeys = GlobalHotkeys(user)
             print("全局快捷键：F6/F7 -/+50ms；F8/F9 -/+10ms；F10 暂停/恢复；F11 退出；Ctrl+Shift+F12 导出 key 日志。", flush=True)
-        with mss.mss() as capture:
+        with (nullcontext(sdk) if sdk else mss.mss()) as capture:
             while True:
                 pacing_now = time.perf_counter()
                 if frame_pacer.deadline is None:
@@ -600,9 +625,12 @@ def run_main(argv, resources):
                         scheduler.log(f"[delay] {delay_ms:.0f}ms (pending taps updated)")
                 if exit_requested:
                     break
-                region = capture_region(user, hwnd, args.crop)
+                if sdk and needs_window and not user.IsWindow(hwnd):
+                    scheduler.log("[exit] 目标窗口已关闭，正在退出。")
+                    break
+                region = sdk.region if sdk else capture_region(user, hwnd, args.crop)
                 if judgment_monitor:
-                    monitor_active = not paused and judgment_focus(hwnd)
+                    monitor_active = not paused and (sdk_mode or judgment_focus(hwnd))
                     judgment_monitor.set_region(region if monitor_active else None)
                 if region is None:
                     reset_tracking()
@@ -617,7 +645,7 @@ def run_main(argv, resources):
                         cap_band = frame_geometry(args, region['width'], region['height']).top_band
                         processing, captured = capture_top_only(region_capture or capture, region, args.process_width, cap_band, judgment_monitor)
                     else:
-                        original = np.asarray(capture.grab(region))[:, :, :3].copy()
+                        original = capture.grab(region) if sdk else np.asarray(capture.grab(region))[:, :, :3].copy()
                         captured = time.perf_counter()
                         if judgment_monitor and judgment_monitor.wants_frame(captured):
                             x1, y1, x2, y2 = judgment_monitor.bounds(region['width'], region['height'])
@@ -658,7 +686,9 @@ def run_main(argv, resources):
                             result.update({key: support[key] for key in ("green_positions", "green_ribbon")})
                     bottom_band_win = (geom.map_y(args.bottom_band[0]), min(900.0, geom.map_y(args.bottom_band[1])))
                     bottom_notes = [] if args.no_preview else detect_bottom_blue(processing, *bottom_band_win)
-                    active = not paused and (not args.send_keys or scheduler.keyboard.focused(hwnd))
+                    stale = sdk_mode and not sdk.fresh()
+                    active = not paused and not stale and (not args.send_keys or scheduler.keyboard.focused(hwnd))
+                    state = 'ACTIVE' if active else ('PAUSED' if paused else 'STALE' if stale else 'PAUSED (focus MuMu)')
                     if active:
                         observation = geom.observation_y * processing.shape[0] / 900
                         yellow_holds = [n for n in result["yellow_notes"] if n["hold_connected"]]
@@ -726,7 +756,7 @@ def run_main(argv, resources):
                             scheduler.log(f"[status] {fps:.1f} FPS cap:{(captured-start)*1000:.1f}ms "
                                   f"cv:{(now-captured)*1000:.1f}ms frame_p95:{frame_p95:.1f}ms delay:{delay_ms:.0f}ms "
                                   f"{frame_timing.stage_summary()} "
-                                  f"{'ACTIVE' if active else 'PAUSED (focus MuMu)'} {scheduler.timing_summary()}")
+                                  f"{state} {scheduler.timing_summary()}")
                             last_report = now
                         remaining = frame_pacer.remaining(time.perf_counter())
                         if remaining > 0:
@@ -741,7 +771,7 @@ def run_main(argv, resources):
                               f"F:{len(result['flick_notes'])} | {args.region} line:{line['y'] if line else 'missing'} "
                               f"| cap:{(captured-start)*1000:.1f}ms cv:{(now-captured)*1000:.1f}ms")
                     cv2.putText(frame, status, (15, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
-                    cv2.putText(frame, f"{'SEND' if args.send_keys else 'DRY'} {'ACTIVE' if active else 'PAUSED'} "
+                    cv2.putText(frame, f"{'SEND' if args.send_keys else 'DRY'} {state} "
                                 f"delay:{delay_ms:.0f}ms hold:{args.hold_ms:.0f}ms", (15, 52),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 200, 255), 1)
                     cv2.putText(frame, estimator.summary(), (15, 74), cv2.FONT_HERSHEY_SIMPLEX,

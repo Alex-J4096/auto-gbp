@@ -10,7 +10,7 @@
 
 - Windows，Python 3.11 或更新版本，使用 `uv` 管理依赖。
 - MuMu 模拟器，游戏参考分辨率为 **1600×900**。
-- 保持窗口可见、未最小化且不被遮挡；发送真实输入时 MuMu 必须在前台。
+- 默认传统捕获需要窗口可见且未被遮挡，真实输入要求 MuMu 在前台。需要后台运行时，请选择 MuMu SDK 截图和触摸输入。
 - 使用键盘模式时，在模拟器内配置以下键位，从左到右对应七条轨道；触摸模式不需要键盘映射。
 
 | 轨道 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
@@ -57,6 +57,21 @@ uv run python -m auto_gbp
 
 配置文件使用 `[settings]` 表，键名为命令行参数名将连字符替换为下划线；未填写的项目使用程序默认值。可复制 `config.example.toml` 为 `config.toml`，或直接在 TUI 保存配置。保存会重写配置（不保留手写注释）；运行中的热键调整不会自动保存。
 
+### 后台截图
+
+在「常用 → 截图方式」选择 **MuMu SDK（后台截图）**。默认读取多开器实例 0 的主屏 0。使用 64 位 Python 和模拟器自带的 `external_renderer_ipc.dll`，无需另装 SDK 或编译器。安装目录留空会读取 Windows 注册表，也可以手填包含 `nx_device` 或 `shell` 的 MuMu 根目录。
+
+首次运行建议先关闭「发送真实输入」，打开预览，按 `4` 核对游戏画面。也可直接运行以下命令测试截图。
+
+```powershell
+uv run python -m auto_gbp.live_preview --capture-backend mumu --mumu-instance 0 --mumu-display 0 --preview
+```
+
+- SDK 使用 Android 原图，忽略窗口裁剪和顶栏补偿。遮挡和最小化不主动暂停采集，实际更新速度取决于模拟器和游戏是否持续渲染。切换截图方式后请重新核对延迟。
+- SDK 配合 `touch` 和真实输入时，切换窗口后仍会发送触摸。请确认 ADB 地址和截图实例一致。触控只支持主屏，截图尺寸必须与 `touch_size` 一致。默认按 F10 暂停或恢复，F11 退出。键盘真实输入始终需要指定窗口聚焦。
+- 初次检测到画面变化前或画面采样点连续 350 ms 未变化时，状态显示 `STALE`，暂停动作并清空待发送事件。静止菜单也会触发，画面更新后自动恢复。截图失败或分辨率变化时退出，不自动切换至桌面截图。
+- 选择「传统捕获（桌面区域）」或 `--capture-backend screen` 即可恢复旧行为。旧配置不需要修改。
+
 ### 触摸输入模式
 
 在 TUI「常用」将输入后端设为 `touch`，并在「触摸输入」页设置 ADB 路径、实例地址、scrcpy 3.3.3 服务端路径、Android 当前横屏尺寸及触摸参数；或直接命令行运行：
@@ -71,7 +86,7 @@ uv run python -m auto_gbp.live_preview --title "MuMu安卓设备" --output-backe
 - 每条长押动态分配独立触点，连续滑条按观察线绿条位置映射移动原触点；普通收尾优先采用两帧确认的尾节点，否则走绿条消失确认。
 - 触摸 flick 参数：`--touch-flick-duration-ms`（默认 **40ms**）、`--touch-flick-distance`（默认 **120**，900 高基准）、`--touch-flick-delay-ms`（空值跟随 `touch-delay-ms`）。
 - 触摸 flick 滑动到终点后保留短暂端点驻留（18ms）再抬起，双押/多指同时 flick 自动错峰 2ms，降低 Android / `scrcpy-server` 同毫秒多指事件冲突；长押尾 flick 复用原触点向上滑动后抬起，已丢失触点的尾 flick 不补造新手指。
-- 暂停、失焦、最小化或退出会取消待发送动作并释放全部触点。ADB 仅在启动时准备服务，运行中通过持久连接发送。
+- 暂停或退出会取消待发送动作并释放全部触点。传统捕获在失焦或最小化时也会执行此操作。ADB 仅在启动时准备服务，运行中通过持久连接发送。
 
 ### 直接命令行运行
 
@@ -180,7 +195,7 @@ uv run python -m auto_gbp.live_preview --send-keys --timing-jitter --jitter-mean
 
 在 TUI「判定日志」页开启，或命令行加 `--judgment-monitor --key-log`。默认区域 `--judgment-roi 640 580 320 110`（1600×900 基准）。
 
-- 无预览的 top/bottom 模式利用 Windows 裁剪区域在单次屏幕传输中仅复制音符区和判定文字区；判定线程默认上限 60 FPS，本帧音符处理和调度完成后唤醒，队列仅保留最新帧，暂停/失焦/最小化时停止采样。
+- 无预览的 top/bottom 模式从同帧提取音符区和判定文字区。判定线程默认上限 60 FPS，本帧音符处理和调度完成后唤醒，队列仅保留最新帧。暂停时停止采样，传统捕获在失焦或最小化时也会停止采样。
 - 内置真实截图模板 **MISS、PERFECT、GREAT**（暂不含 GOOD/BAD/FAST/SLOW），可用 `--judgment-templates 目录` 替换。连续两帧匹配确认后记录一次 `[judgment]`，作为定位 Miss/Great 时段的辅助日志，不等同于游戏结算统计。
 
 ### 运行日志与导出
@@ -193,7 +208,7 @@ uv run python -m auto_gbp.live_preview --send-keys --timing-jitter --jitter-mean
 
 ### 常见问题
 
-- **手动输入有效、程序无效**：确认开启 `--send-keys`、MuMu 在前台且权限等级一致；触摸模式请先用 `adb_gbp_touch` 独立测试确认 ADB 与 `scrcpy-server` 连通。
+- **手动输入有效、程序无效**：确认开启 `--send-keys`。传统捕获或键盘输入需要 MuMu 在前台。触摸模式请先用 `adb_gbp_touch` 独立测试确认 ADB 与 `scrcpy-server` 连通。
 - **漏键或判定偏移**：先关闭随机偏移，检查 `[status]` 中的 `send-late-p95`、`skip-held`、`expired` 及 `[geometry]` 中的换算参数；排查漏判建议导出 `Ctrl+Shift+F12` 日志或使用 `devtools` 录屏离线回放。
 - **性能瓶颈**：关闭 `--preview`；可调整 `--cv-threads`（默认 2，小区域并非越大越快）或降低 `--process-width`（过低会影响远处小音符识别）。
 
@@ -245,4 +260,4 @@ auto-gbp/
 
 ## 已知限制
 
-这是依赖固定布局和人工延迟的原型，不是硬实时输入系统。背景特效、严重掉帧、极高密度同轨音符、复杂交叉长押和变速谱面仍可能导致误判。不支持遮挡或最小化后的后台捕捉。请仅在允许的环境下使用。
+这是依赖固定布局和人工延迟的原型。背景特效、严重掉帧、极高密度同轨音符、复杂交叉长押和变速谱面仍可能导致误判。请仅在允许的环境下使用。

@@ -170,7 +170,9 @@ def plain_menu(values, path, input_fn=input, output=print):
             if choice in {'r', 's'}:
                 argv = validate(values)
                 if values['send_keys']:
-                    if input_fn('即将发送真实按键，请确认 MuMu 映射已配置。输入 y 确认：').strip().lower() != 'y':
+                    if values['capture_backend'] == 'mumu' and values['output_backend'] == 'touch':
+                        output(f"后台触摸在切换窗口后继续，请确认实例 {values['mumu_instance']} 对应 {values['adb_serial']}。")
+                    if input_fn('即将发送真实输入，输入 y 确认：').strip().lower() != 'y':
                         continue
                 if choice == 's':
                     save_config(path, values)
@@ -210,7 +212,10 @@ def main(argv=None):
         parser.error(f'无法读取配置：{exc}')
     selected = (plain_menu if options.plain else menu)(values, options.config)
     if selected is not None:
-        run_game(selected)
+        try:
+            run_game(selected)
+        except RuntimeError as exc:
+            parser.exit(1, f'运行失败：{exc}\n')
 
 
 if __name__ == '__main__':

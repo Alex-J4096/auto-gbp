@@ -48,7 +48,8 @@ def _mumu_toolbar(args, width, height):
     """Return (extra_ref, scale) when a MuMu client window includes a top tab bar."""
     game_height = width * 9 / 16
     extra = height - game_height
-    if (args.crop or 'mumu' not in (args.title or '').casefold()
+    if (getattr(args, 'capture_backend', 'screen') == 'mumu'
+            or args.crop or 'mumu' not in (args.title or '').casefold()
             or args.touch_size[0] * 9 != args.touch_size[1] * 16
             or not .015 <= extra / height <= .08):
         return None
