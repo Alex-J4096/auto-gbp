@@ -96,7 +96,9 @@ class MuMuCapture:
             if min(x, y) < 0 or min(w, h) <= 0 or x+w > self.width or y+h > self.height:
                 raise RuntimeError('截图区域超出 MuMu 画面')
             raw = self.pixels[self.height-y-h:self.height-y, x:x+w]
-            blocks.append(cv2.flip(cv2.cvtColor(raw, cv2.COLOR_RGBA2BGR), 0))
+            bgr = cv2.cvtColor(raw, cv2.COLOR_RGBA2BGR)
+            cv2.flip(bgr, 0, dst=bgr)
+            blocks.append(bgr)
         return blocks
 
     def grab(self, region):

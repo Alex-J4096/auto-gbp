@@ -13,7 +13,9 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
+from auto_gbp.detect_notes import analyze_top_frame, extract_markers
 from auto_gbp.geometry import frame_geometry
+from auto_gbp.live_preview import BandCanvas, capture_top_only
 from auto_gbp.mumu_capture import MuMuCapture
 from auto_gbp.tap_output import CrossingTracker, lane_projection
 from .common import RecordingWriter, dump, frames, load, settings_from
@@ -105,6 +107,80 @@ class MuMuChecks(unittest.TestCase):
         for field, invalid in [('mumu_instance', -1), ('mumu_display', 1)]:
             with self.assertRaises(ValueError):
                 validate({**values, field: invalid})
+
+
+class SparseVisionChecks(unittest.TestCase):
+    def test_components_restore_offsets_and_mask(self):
+        raw = np.zeros((110, 401), np.uint8)
+        raw[33:40, 51:111] = 255
+        raw[33:40, 233:293] = 255
+        raw[3, 5] = 255
+        with patch.object(cv2, 'connectedComponentsWithStats',
+                          wraps=cv2.connectedComponentsWithStats) as components:
+            kept, notes = extract_markers(raw, frame_shape=(900, 1600), offset=(600, 120))
+            self.assertLess(components.call_args.args[0].size, raw.size // 10)
+            self.assertEqual([(n['x'], n['y'], n['mask_area']) for n in notes],
+                             [(651, 153, 420), (833, 153, 420)])
+            raw[3, 5] = 0
+            np.testing.assert_array_equal(kept, raw)
+            self.assertEqual(extract_markers(raw, frame_shape=(900, 1600),
+                                             offset=(600, 120), build_mask=False), (None, notes))
+
+    def test_empty_and_noise_skip_components(self):
+        raw = np.zeros((100, 601), np.uint8)
+        with patch.object(cv2, 'connectedComponentsWithStats', side_effect=AssertionError):
+            self.assertEqual(extract_markers(raw, build_mask=False), (None, []))
+            raw[57, 291] = 255
+            kept, notes = extract_markers(raw)
+            self.assertEqual(notes, [])
+            self.assertFalse(kept.any())
+
+    def test_faint_ribbon_survives_face_crop_and_no_stale_pixels(self):
+        for width in (800, 1200, 1600):
+            # V=90 supports a hold but is below every face threshold. The 800px
+            # version also exercises a four-pixel (asymmetric) opening kernel.
+            image = np.zeros((900, 1600, 3), np.uint8)
+            image[90:149, 783:817] = (0, 90, 0)
+            image[153:164, 771:829] = (0, 220, 255)
+            frame = cv2.resize(image, (width, round(width * 9 / 16)), interpolation=cv2.INTER_NEAREST)
+            options = dict(green_holds=True, flicks=True, top=80, bottom=260)
+            expected, preview = analyze_top_frame(frame, **options)
+            self.assertTrue(expected['yellow_notes'][0]['green_above'])
+            self.assertEqual(analyze_top_frame(frame, render=False, **options), (expected, {}))
+            frame.fill(0)
+            frame[:, width//2-5:width//2+5] = (0, 90, 0)
+            result, _ = analyze_top_frame(frame, render=False, **options)
+            self.assertFalse(result['yellow_notes'])
+            self.assertTrue(result['green_ribbon'][3])
+            frame.fill(0)
+            blank, _ = analyze_top_frame(frame, render=False, **options)
+            self.assertFalse(any(blank['green_ribbon']))
+            self.assertTrue(result['green_ribbon'][3])
+            self.assertTrue(preview['06_relevant_only.png'][:, :, 2].max() == 255)
+
+    def test_canvas_reused_only_for_same_layout(self):
+        class Capture:
+            color = (12, 23, 34, 56)
+
+            def grab(self, area):
+                return np.full((area['height'], area['width'], 4), self.color, np.uint8)
+
+        capture = Capture()
+        canvas = BandCanvas()
+        region = dict(left=10, top=20, width=1600, height=900)
+        def grab(band, width=1200):
+            return capture_top_only(capture, region, width, band, canvas=canvas)[0]
+
+        first = grab((80, 260))
+        np.testing.assert_array_equal(first[120, 600], [12, 23, 34])
+        capture.color = (45, 67, 89, 0)
+        second = grab((80, 260))
+        self.assertIs(first, second)
+        np.testing.assert_array_equal(second[120, 600], [45, 67, 89])
+        shifted = grab((480, 700))
+        self.assertFalse(shifted[:350].any())
+        np.testing.assert_array_equal(shifted[450, 600], [45, 67, 89])
+        self.assertEqual(grab((80, 260), 800).shape, (450, 800, 3))
 
 
 class LaneChecks(unittest.TestCase):

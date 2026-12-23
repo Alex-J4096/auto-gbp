@@ -6,6 +6,7 @@ painted and copied to Python. No private MSS interfaces are used.
 import ctypes as c
 from ctypes import wintypes as w
 
+import cv2
 import numpy as np
 
 
@@ -102,7 +103,8 @@ class RegionCapture:
         self._check(self.gdi.BitBlt(self.destination, 0, 0, right-left, bottom-top,
                                   self.source, left, top, 0x40CC0020))
         self._check(self.gdi.GdiFlush())
-        return [self.pixels[y1:y2, x1:x2, :3].copy() for x1, y1, x2, y2 in rectangles]
+        return [cv2.cvtColor(self.pixels[y1:y2, x1:x2], cv2.COLOR_BGRA2BGR)
+                for x1, y1, x2, y2 in rectangles]
 
     def close(self):
         self.pixels = None

@@ -10,6 +10,7 @@ import argparse
 import json
 from functools import lru_cache
 from pathlib import Path
+from threading import local
 
 import cv2
 import numpy as np
@@ -80,18 +81,53 @@ def detect(image: np.ndarray, hue_low: int, hue_high: int,
     return field, kept_mask, notes
 
 
+@lru_cache(maxsize=16)
+def _horizontal_kernel(width):
+    return cv2.getStructuringElement(cv2.MORPH_RECT, (max(3, round(7 * (width / REFERENCE_WIDTH))), 1))
+
+
+class _TopBuffers(local):
+    """Keep one scratch set per detection thread. No returned image aliases it."""
+    shape = None
+
+    def prepare(self, shape):
+        if self.shape != shape:
+            self.hsv = np.empty((*shape, 3), np.uint8)
+            self.green = np.empty(shape, np.uint8)
+            self.mask = np.empty(shape, np.uint8)
+            self.filtered = np.empty(shape, np.uint8)
+            self.labels = np.empty(shape, np.int32)
+            self.shape = shape
+
+
+_buffers = _TopBuffers()
+
+
 def extract_markers(raw: np.ndarray, min_note_y: int = 38,
                     frame_shape: tuple | None = None,
                     offset: tuple[int, int] = (0, 0), *,
                     build_mask: bool = True, geometry: LaneGeometry | None = None,
-                    checkpoints: bool = False) -> tuple[np.ndarray | None, list[dict]]:
+                    checkpoints: bool = False, buffers=None) -> tuple[np.ndarray | None, list[dict]]:
     """Horizontal note faces; perspective constrains their expected width."""
     height, width = (frame_shape or raw.shape)[:2]
     sx, sy = width / REFERENCE_WIDTH, height / REFERENCE_HEIGHT
-    horizontal = cv2.getStructuringElement(cv2.MORPH_RECT, (max(3, round(7 * sx)), 1))
-    filtered = cv2.morphologyEx(raw, cv2.MORPH_OPEN, horizontal)
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(filtered, 8)
     kept = np.zeros_like(raw) if build_mask else None
+    if not cv2.hasNonZero(raw):
+        return kept, []
+    dst = buffers.filtered[:raw.shape[0], :raw.shape[1]] if buffers is not None else None
+    filtered = cv2.morphologyEx(raw, cv2.MORPH_OPEN, _horizontal_kernel(width), dst=dst)
+    left, top, w, h = cv2.boundingRect(filtered)
+    if not w:
+        return kept, []
+    # Preserve OpenCV's 2x2 block alignment and tie order for simultaneous notes.
+    right, bottom = left + w, top + h
+    left -= left % 2
+    top -= top % 2
+    active = filtered[top:bottom, left:right]
+    dst = buffers.labels[:active.shape[0], :active.shape[1]] if buffers is not None else None
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(active, labels=dst, connectivity=8)
+    offset = offset[0] + left, offset[1] + top
+    kept_roi = kept[top:bottom, left:right] if build_mask else None
     markers = []
     for label in range(1, count):
         x, y, w, h, area = map(int, stats[label])
@@ -119,8 +155,8 @@ def extract_markers(raw: np.ndarray, min_note_y: int = 38,
                         and abs(left_lf - lane_l) <= 0.30 and abs(right_lf - lane_r) <= 0.30):
                     split_centres = (left_x_ref * sx, right_x_ref * sx)
         if split_centres is not None:
-            if kept is not None:
-                region = kept[y:y + h, x:x + w]
+            if kept_roi is not None:
+                region = kept_roi[y:y + h, x:x + w]
                 region[labels[y:y + h, x:x + w] == label] = 255
             note_w = min(w, max(1, round(expected_width * sx)))
             for cx_px in split_centres:
@@ -139,8 +175,8 @@ def extract_markers(raw: np.ndarray, min_note_y: int = 38,
         if (not thin and hr < 2) or hr > 60 or wr / max(hr, 1) < 2.3 or area < 10 * sx * sy:
             continue
         # Restrict label comparison to its bounding box, not the full frame.
-        if kept is not None:
-            region = kept[y:y + h, x:x + w]
+        if kept_roi is not None:
+            region = kept_roi[y:y + h, x:x + w]
             region[labels[y:y + h, x:x + w] == label] = 255
         markers.append({"x": x + offset[0], "y": y + offset[1], "width": w, "height": h,
                         "center_x": round(x + offset[0] + w / 2, 1),
@@ -252,6 +288,30 @@ def _ribbon_positions(green, row, geometry, x1, y1, sx, sy):
     return sorted(positions)
 
 
+_FACES = (
+    ("blue_notes", "B", (85, 90, 95), (110, 255, 255), (255, 210, 0)),
+    ("yellow_notes", "Y", (15, 100, 170), (34, 255, 255), (0, 230, 255)),
+    ("green_nodes", "G", (35, 60, 190), (65, 255, 255), (40, 255, 90)),
+    ("flick_notes", "F", (145, 60, 185), (179, 255, 255), (210, 70, 255)),
+)
+_FACE_LOW = tuple(map(min, zip(*(face[2] for face in _FACES))))
+_FACE_HIGH = tuple(map(max, zip(*(face[3] for face in _FACES))))
+
+
+def _face_bounds(hsv, field, width, mask):
+    """A superset of all four colour masks. Fainter ribbon evidence stays full-size."""
+    cv2.inRange(hsv, _FACE_LOW, _FACE_HIGH, dst=mask)
+    cv2.bitwise_and(mask, field, dst=mask)
+    x, y, w, h = cv2.boundingRect(mask)
+    if not w:
+        return 0, 0, 0, 0
+    # Keep zero neighbours for both passes of the horizontal opening, including
+    # even-width kernels. At the original image edges use OpenCV's usual border.
+    pad = _horizontal_kernel(width).shape[1]
+    left = max(0, x - pad)
+    return left - left % 2, y - y % 2, min(field.shape[1], x + w + pad), y + h
+
+
 def analyze_top_frame(image: np.ndarray, top: float = 34, bottom: float = 200,
                       observation_y: float = 160, judgment_y: float = 738.52,
                       render: bool = True, green_holds: bool = False,
@@ -274,26 +334,31 @@ def analyze_top_frame(image: np.ndarray, top: float = 34, bottom: float = 200,
     roi = image[y1:y2, x1:x2]
     if roi.size == 0:
         raise ValueError("图像过小，顶部区域为空")
-    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    green_support = cv2.bitwise_and(cv2.inRange(hsv, (35, 65, 85), (85, 255, 255)), field)
+    _buffers.prepare(field.shape)
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV, dst=_buffers.hsv)
+    green_support = cv2.inRange(hsv, (35, 65, 85), (85, 255, 255), dst=_buffers.green)
+    cv2.bitwise_and(green_support, field, dst=green_support)
+    face_field, face_offset = field, (x1, y1)
     if render:
         overlay, features, filtered = image.copy(), np.zeros_like(image), np.zeros_like(image)
+    else:
+        left, top_px, right, bottom_px = _face_bounds(hsv, field, width, _buffers.mask)
+        hsv = hsv[top_px:bottom_px, left:right]
+        face_field = field[top_px:bottom_px, left:right]
+        face_offset = x1 + left, y1 + top_px
+    raw = _buffers.mask[:face_field.shape[0], :face_field.shape[1]]
     groups = {}
-    for name, prefix, low, high, color in [
-        ("blue_notes", "B", (85, 90, 95), (110, 255, 255), (255, 210, 0)),
-        ("yellow_notes", "Y", (15, 100, 170), (34, 255, 255), (0, 230, 255)),
-        ("green_nodes", "G", (35, 60, 190), (65, 255, 255), (40, 255, 90)),
-        ("flick_notes", "F", (145, 60, 185), (179, 255, 255), (210, 70, 255)),
-    ]:
-        if (not render and name not in ("blue_notes", "yellow_notes")
+    for name, prefix, low, high, color in _FACES:
+        if not raw.size or (not render and name not in ("blue_notes", "yellow_notes")
                 and not (green_holds and name == "green_nodes")
                 and not (flicks and name == "flick_notes")):
             groups[name] = []
             continue
-        raw = cv2.bitwise_and(cv2.inRange(hsv, low, high), field)
+        cv2.inRange(hsv, low, high, dst=raw)
+        cv2.bitwise_and(raw, face_field, dst=raw)
         green_faces = name == 'green_nodes'
-        kept, markers = extract_markers(raw, top, image.shape, (x1, y1), build_mask=render,
-                                        geometry=geometry, checkpoints=green_faces)
+        kept, markers = extract_markers(raw, top, image.shape, face_offset, build_mask=render,
+                                        geometry=geometry, checkpoints=green_faces, buffers=_buffers)
         if green_faces:
             classify_green_roles(markers, green_support, (x1, y1), field)
             accepted = []
@@ -308,7 +373,7 @@ def analyze_top_frame(image: np.ndarray, top: float = 34, bottom: float = 200,
                 accepted.append(node)
             markers = accepted
         if render:
-            filtered[y1:y2, x1:x2][kept > 0] = roi[kept > 0]
+            cv2.copyTo(roi, kept, filtered[y1:y2, x1:x2])
         for index, note in enumerate(markers, 1):
             x, y, w, h = note["x"], note["y"], note["width"], note["height"]
             if name == "flick_notes":

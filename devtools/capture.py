@@ -33,7 +33,7 @@ def main(argv=None):
     values = settings_from(options.config, overrides)
     args = runtime(values)
     from auto_gbp.live_preview import (windows_api, list_windows, capture_region,
-                                       capture_top_only, FramePacer)
+                                       BandCanvas, capture_top_only, FramePacer)
     from auto_gbp.region_capture import RegionCapture
     sdk_mode = args.capture_backend == 'mumu'
     if options.list or not sdk_mode:
@@ -73,6 +73,7 @@ def main(argv=None):
     ), options.queue_size)
     origin = time.perf_counter()
     pacer = FramePacer(args.fps)
+    canvas = BandCanvas()
     segment, geometry, interrupted = 0, None, False
     next_report = origin + 2
     successful = False
@@ -96,9 +97,11 @@ def main(argv=None):
                     segment += 1
                 geometry, interrupted = current, False
                 if args.region in ('top', 'bottom'):
-                    image, captured = capture_top_only(band_capture, region, args.process_width, args.top_band)
+                    image, captured = capture_top_only(band_capture, region, args.process_width, args.top_band,
+                                                       None, canvas)
                 else:
-                    image = full_capture.grab(region) if sdk_mode else np.asarray(full_capture.grab(region))[:, :, :3].copy()
+                    image = full_capture.grab(region) if sdk_mode else cv2.cvtColor(
+                        np.asarray(full_capture.grab(region)), cv2.COLOR_BGRA2BGR)
                     captured = time.perf_counter()
                     if image.shape[1] > args.process_width:
                         scale = args.process_width / image.shape[1]

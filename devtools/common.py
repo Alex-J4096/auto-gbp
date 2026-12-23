@@ -103,7 +103,7 @@ class RecordingWriter:
         row = dict(index=index, t_ms=timestamp_ms, segment=segment,
                    shape=list(image.shape), file=f'frames/{index:08d}.png')
         try:
-            # capture_top_only returns a fresh canvas; own the pixels regardless.
+            # The next capture may overwrite the canvas while the writer encodes.
             self.queue.put_nowait((row, image.copy()))
             return True
         except queue.Full:

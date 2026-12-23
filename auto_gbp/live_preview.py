@@ -159,7 +159,22 @@ class FrameTiming:
         return rate, float(np.percentile(intervals, 95))
 
 
-def capture_top_only(capture, region, process_width, band, monitor=None):
+class BandCanvas:
+    """Owned by one capture loop. Its image is valid until the next grab."""
+    def __init__(self):
+        self.layout = None
+
+    def resize_into(self, pixels, width, height, left, top, right, bottom):
+        layout = width, height, left, top, right, bottom
+        if layout != self.layout:
+            self.frame = np.zeros((height, width, 3), np.uint8)
+            self.band = self.frame[top:bottom, left:right]
+            self.layout = layout
+        cv2.resize(pixels, (right - left, bottom - top), dst=self.band, interpolation=cv2.INTER_AREA)
+        return self.frame
+
+
+def capture_top_only(capture, region, process_width, band, monitor=None, canvas=None):
     """Grab only the central top band, retaining full-game coordinate geometry."""
     width, height = region["width"], region["height"]
     sx, sy = width / 1600, height / 900
@@ -188,19 +203,18 @@ def capture_top_only(capture, region, process_width, band, monitor=None):
     else:
         small_region = {"left": region["left"] + gx1, "top": region["top"] + gy1,
                         "width": gx2 - gx1, "height": gy2 - gy1}
-        grabbed = np.asarray(capture.grab(small_region))[:, :, :3]
+        grabbed = np.asarray(capture.grab(small_region))
         captured = time.perf_counter()
-        pixels = grabbed[y1-gy1:y2-gy1, x1-gx1:x2-gx1].copy()
+        pixels = cv2.cvtColor(grabbed[y1-gy1:y2-gy1, x1-gx1:x2-gx1], cv2.COLOR_BGRA2BGR)
         if bounds and monitor.wants_frame(captured):
-            monitor.submit(grabbed[jy1-gy1:jy2-gy1, jx1-gx1:jx2-gx1].copy(), captured)
+            monitor.submit(cv2.cvtColor(grabbed[jy1-gy1:jy2-gy1, jx1-gx1:jx2-gx1], cv2.COLOR_BGRA2BGR), captured)
     ratio = min(1, process_width / width)
     out_width, out_height = round(width * ratio), round(height * ratio)
-    frame = np.zeros((out_height, out_width, 3), np.uint8)
     left, right = round(x1 * ratio), min(out_width, round(x2 * ratio))
     top, bottom = round(y1 * ratio), min(out_height, round(y2 * ratio))
     if right <= left or bottom <= top:
         raise RuntimeError("捕捉区域过小，请增大 process-width 或顶部范围")
-    frame[top:bottom, left:right] = cv2.resize(pixels, (right - left, bottom - top), interpolation=cv2.INTER_AREA)
+    frame = (canvas or BandCanvas()).resize_into(pixels, out_width, out_height, left, top, right, bottom)
     return frame, captured
 
 
@@ -584,6 +598,7 @@ def run_main(argv, resources):
     print(f"识别模式 {args.region}，观察线 {args.observation_y:g}，确认线 {args.confirmation_y:g} "
           f"(0 表示单线)，配置轨距 {args.lane_spacing:.2f}px")
     last_shape = None
+    canvas = BandCanvas()
     if args.region == "bottom":
         print("底部模式使用独立 bottom-delay-ms；默认 0 未校准，请实验调整。")
     output = '后台触摸' if sdk and args.output_backend == 'touch' else '真实输入（仅目标窗口聚焦时）'
@@ -643,9 +658,11 @@ def run_main(argv, resources):
                 else:
                     if args.no_preview and args.region in ("top", "bottom"):
                         cap_band = frame_geometry(args, region['width'], region['height']).top_band
-                        processing, captured = capture_top_only(region_capture or capture, region, args.process_width, cap_band, judgment_monitor)
+                        processing, captured = capture_top_only(region_capture or capture, region, args.process_width,
+                                                                cap_band, judgment_monitor, canvas)
                     else:
-                        original = capture.grab(region) if sdk else np.asarray(capture.grab(region))[:, :, :3].copy()
+                        original = capture.grab(region) if sdk else cv2.cvtColor(
+                            np.asarray(capture.grab(region)), cv2.COLOR_BGRA2BGR)
                         captured = time.perf_counter()
                         if judgment_monitor and judgment_monitor.wants_frame(captured):
                             x1, y1, x2, y2 = judgment_monitor.bounds(region['width'], region['height'])
